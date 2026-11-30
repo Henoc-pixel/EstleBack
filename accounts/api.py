@@ -9,8 +9,16 @@ from asgiref.sync import sync_to_async
 from django.contrib.auth import get_user_model
 from django.db.models import Count, Q, Sum
 from django.utils.text import slugify
-from ninja import Router
+from ninja import Router, Schema
 from ninja.errors import HttpError
+from core.mailer import (
+    fire_and_forget_email,
+    render_otp_verification_email,
+    render_password_reset_email,
+    render_welcome_email,
+    send_brevo_email,
+)
+from core.uid_utils import parse_uuid
 from store.models import Order, Product, ProductVariant
 from .auth_helpers import (
     AsyncAdminAuthBearer,
@@ -21,7 +29,7 @@ from .auth_helpers import (
     record_audit,
     require_permission,
 )
-from .models import ALL_PERMISSIONS, AuditLog, CustomerAddress, Notification, StaffRole
+from .models import ALL_PERMISSIONS, AuditLog, CustomerAddress, EmailVerificationCode, Notification, StaffRole
 from .schemas import (
     AddressOutSchema,
     AddressWriteSchema,
@@ -36,6 +44,7 @@ from .schemas import (
     RegisterSchema,
     RoleOutSchema,
     RoleWriteSchema,
+    SendVerificationCodeSchema,
     TokenResponseSchema,
     TwoFactorCodeSchema,
     TwoFactorDisableSchema,
@@ -51,13 +60,13 @@ from .totp import (
 )
 
 User = get_user_model()
-router = Router(tags=["Authentification, RBAC, 2FA & Équipe ESTLE"])
+router = Router(tags=["Authentification, RBAC, 2FA & Équipe ETSLE"])
 
 
 def _serialize_user(user) -> dict:
     role = getattr(user, "role", None)
     return {
-        "id": user.id,
+        "id": str(user.uid),
         "email": user.email,
         "first_name": user.first_name,
         "last_name": user.last_name,
@@ -66,7 +75,7 @@ def _serialize_user(user) -> dict:
         "default_commune": user.default_commune,
         "default_address": user.default_address,
         "account_type": user.account_type,
-        "role_id": role.id if role else None,
+        "role_id": str(role.uid) if role else None,
         "role_code": role.code if role else None,
         "role_name": role.name if role else ("Super Admin" if user.is_superuser else "Client"),
         "permissions": user.effective_permissions,
@@ -97,16 +106,78 @@ async def _get_or_create_client_role() -> StaffRole:
 # 1. AUTHENTIFICATION CLIENT / COLLABORATEUR + GOOGLE + 2FA
 # ============================================================================
 
+@router.post("/send-verification-code")
+async def send_verification_code(request, data: SendVerificationCodeSchema):
+    from datetime import timedelta
+    from django.utils import timezone
+
+    email = data.email.strip().lower()
+    if await User.objects.filter(email=email).aexists():
+        raise HttpError(400, "Un compte avec cette adresse e-mail existe déjà.")
+
+    # Invalider les anciens codes non utilisés pour cette adresse
+    await EmailVerificationCode.objects.filter(email=email, used=False).aupdate(used=True)
+
+    code = f"{secrets.randbelow(900000) + 100000}"
+    expires_at = timezone.now() + timedelta(minutes=15)
+    await EmailVerificationCode.objects.acreate(
+        email=email,
+        code=code,
+        expires_at=expires_at,
+    )
+
+    subject, html_body = render_otp_verification_email(code, data.first_name.strip(), minutes=15)
+    delivery = await send_brevo_email(to=email, subject=subject, html_body=html_body)
+    if not delivery.get("delivered"):
+        raise HttpError(
+            502,
+            "Impossible d'envoyer le code de vérification par e-mail pour le moment. Veuillez réessayer.",
+        )
+
+    return {
+        "ok": True,
+        "message": f"Un code de vérification à 6 chiffres a été envoyé à {email} (valable 15 minutes).",
+        "expires_in_minutes": 15,
+    }
+
+
 @router.post("/register", response={201: TokenResponseSchema})
 async def register(request, data: RegisterSchema):
-    exists = await User.objects.filter(email=data.email.lower()).aexists()
+    from django.utils import timezone
+
+    email = data.email.strip().lower()
+    exists = await User.objects.filter(email=email).aexists()
     if exists:
         raise HttpError(400, "Un compte avec cette adresse e-mail existe déjà.")
+
+    otp = await EmailVerificationCode.objects.filter(
+        email=email,
+        used=False,
+    ).order_by("-created_at").afirst()
+
+    if not otp:
+        raise HttpError(400, "Veuillez d'abord demander un code de vérification par e-mail.")
+    if otp.expires_at < timezone.now():
+        otp.used = True
+        await otp.asave(update_fields=["used"])
+        raise HttpError(400, "Ce code de vérification a expiré. Demandez-en un nouveau.")
+    if otp.attempts >= 5:
+        otp.used = True
+        await otp.asave(update_fields=["used"])
+        raise HttpError(400, "Trop de tentatives incorrectes. Demandez un nouveau code.")
+    if otp.code != data.verification_code.strip():
+        otp.attempts += 1
+        await otp.asave(update_fields=["attempts"])
+        remaining = max(0, 5 - otp.attempts)
+        raise HttpError(400, f"Code de vérification invalide ({remaining} essai(s) restant(s)).")
+
+    otp.used = True
+    await otp.asave(update_fields=["used"])
 
     client_role = await _get_or_create_client_role()
 
     user = await sync_to_async(User.objects.create_user)(
-        email=data.email.lower(),
+        email=email,
         password=data.password,
         first_name=data.first_name,
         last_name=data.last_name,
@@ -120,8 +191,17 @@ async def register(request, data: RegisterSchema):
     )
     user = await User.objects.select_related("role").aget(id=user.id)
 
-    access_token = create_token(user.id, token_type="access")
-    refresh_token = create_token(user.id, token_type="refresh")
+    site_url = os.getenv("FRONTEND_URL", "http://localhost:3000").rstrip("/")
+    w_subject, w_html = render_welcome_email(user.first_name, site_url)
+    fire_and_forget_email(to=user.email, subject=w_subject, html_body=w_html)
+
+    from datetime import timedelta
+
+    remember = bool(getattr(data, "remember_me", False))
+    access_ttl = timedelta(days=30) if remember else None
+    refresh_ttl = timedelta(days=60) if remember else None
+    access_token = create_token(user.id, token_type="access", expires_delta=access_ttl)
+    refresh_token = create_token(user.id, token_type="refresh", expires_delta=refresh_ttl)
 
     return 201, {
         "access_token": access_token,
@@ -158,8 +238,13 @@ async def login(request, data: LoginSchema):
             "user": _serialize_user(user),
         }
 
-    access_token = create_token(user.id, token_type="access")
-    refresh_token = create_token(user.id, token_type="refresh")
+    from datetime import timedelta
+
+    remember = bool(getattr(data, "remember_me", False))
+    access_ttl = timedelta(days=30) if remember else None
+    refresh_ttl = timedelta(days=60) if remember else None
+    access_token = create_token(user.id, token_type="access", expires_delta=access_ttl)
+    refresh_token = create_token(user.id, token_type="refresh", expires_delta=refresh_ttl)
 
     return {
         "access_token": access_token,
@@ -198,8 +283,13 @@ async def verify_2fa_login(request, data: TwoFactorVerifyLoginSchema):
     if not is_valid_totp and not is_valid_backup:
         raise HttpError(401, "Code 2FA ou code de secours invalide.")
 
-    access_token = create_token(user.id, token_type="access")
-    refresh_token = create_token(user.id, token_type="refresh")
+    from datetime import timedelta
+
+    remember = bool(getattr(data, "remember_me", False))
+    access_ttl = timedelta(days=30) if remember else None
+    refresh_ttl = timedelta(days=60) if remember else None
+    access_token = create_token(user.id, token_type="access", expires_delta=access_ttl)
+    refresh_token = create_token(user.id, token_type="refresh", expires_delta=refresh_ttl)
 
     return {
         "access_token": access_token,
@@ -313,8 +403,13 @@ async def google_auth(request, data: GoogleAuthSchema):
             "user": _serialize_user(user),
         }
 
-    access_token = create_token(user.id, token_type="access")
-    refresh_token = create_token(user.id, token_type="refresh")
+    from datetime import timedelta
+
+    remember = bool(getattr(data, "remember_me", False))
+    access_ttl = timedelta(days=30) if remember else None
+    refresh_ttl = timedelta(days=60) if remember else None
+    access_token = create_token(user.id, token_type="access", expires_delta=access_ttl)
+    refresh_token = create_token(user.id, token_type="refresh", expires_delta=refresh_ttl)
 
     return {
         "access_token": access_token,
@@ -368,7 +463,7 @@ async def setup_2fa(request):
     secret = generate_totp_secret()
     user.totp_secret = secret
     await user.asave(update_fields=["totp_secret"])
-    otpauth_uri = build_otpauth_uri(user.email, secret, issuer="ESTLE")
+    otpauth_uri = build_otpauth_uri(user.email, secret, issuer="ETSLE")
     qr_url = f"https://api.qrserver.com/v1/create-qr-code/?size=220x220&data={urllib.parse.quote(otpauth_uri)}"
     return {
         "secret": secret,
@@ -454,15 +549,16 @@ async def create_address(request, data: AddressWriteSchema):
 
 
 @router.put("/addresses/{addr_id}", response=AddressOutSchema, auth=AsyncAuthBearer())
-async def update_address(request, addr_id: int, data: AddressWriteSchema):
+async def update_address(request, addr_id: str, data: AddressWriteSchema):
     user = request.auth
+    addr_uid = parse_uuid(addr_id, "Adresse introuvable.")
     try:
-        addr = await CustomerAddress.objects.aget(id=addr_id, user=user)
+        addr = await CustomerAddress.objects.aget(uid=addr_uid, user=user)
     except CustomerAddress.DoesNotExist:
         raise HttpError(404, "Adresse introuvable.")
 
     if data.is_default:
-        await CustomerAddress.objects.filter(user=user, is_default=True).exclude(id=addr_id).aupdate(is_default=False)
+        await CustomerAddress.objects.filter(user=user, is_default=True).exclude(uid=addr_uid).aupdate(is_default=False)
 
     addr.label = data.label or addr.label
     addr.recipient_name = data.recipient_name
@@ -480,9 +576,10 @@ async def update_address(request, addr_id: int, data: AddressWriteSchema):
 
 
 @router.delete("/addresses/{addr_id}", auth=AsyncAuthBearer())
-async def delete_address(request, addr_id: int):
+async def delete_address(request, addr_id: str):
     user = request.auth
-    deleted, _ = await CustomerAddress.objects.filter(id=addr_id, user=user).adelete()
+    addr_uid = parse_uuid(addr_id, "Adresse introuvable.")
+    deleted, _ = await CustomerAddress.objects.filter(uid=addr_uid, user=user).adelete()
     if not deleted:
         raise HttpError(404, "Adresse introuvable.")
     remaining = await CustomerAddress.objects.filter(user=user).afirst()
@@ -493,10 +590,11 @@ async def delete_address(request, addr_id: int):
 
 
 @router.post("/addresses/{addr_id}/default", response=AddressOutSchema, auth=AsyncAuthBearer())
-async def set_default_address(request, addr_id: int):
+async def set_default_address(request, addr_id: str):
     user = request.auth
+    addr_uid = parse_uuid(addr_id, "Adresse introuvable.")
     try:
-        addr = await CustomerAddress.objects.aget(id=addr_id, user=user)
+        addr = await CustomerAddress.objects.aget(uid=addr_uid, user=user)
     except CustomerAddress.DoesNotExist:
         raise HttpError(404, "Adresse introuvable.")
     await CustomerAddress.objects.filter(user=user, is_default=True).aupdate(is_default=False)
@@ -509,7 +607,7 @@ async def set_default_address(request, addr_id: int):
 # 4. ADMINISTRATION : KPIs, RÔLES & PERMISSIONS, COLLABORATEURS, CLIENTS & AUDIT
 # ============================================================================
 
-@router.get("/admin/dashboard", auth=AsyncAdminAuthBearer())
+@router.get("/v-ctrl-x9k/dashboard", auth=AsyncAdminAuthBearer())
 async def admin_dashboard_kpis(request):
     def _compute():
         orders_qs = Order.objects.all()
@@ -532,8 +630,8 @@ async def admin_dashboard_kpis(request):
         )
         low_stock = [
             {
-                "variant_id": v.id,
-                "product_id": v.product_id,
+                "variant_id": str(v.uid),
+                "product_id": str(v.product.uid),
                 "product_name": v.product.name,
                 "size": v.size,
                 "color_name": v.color_name,
@@ -544,7 +642,7 @@ async def admin_dashboard_kpis(request):
 
         recent_orders = [
             {
-                "id": o.id,
+                "id": str(o.uid),
                 "order_number": o.order_number,
                 "full_name": o.full_name,
                 "city": o.city,
@@ -573,18 +671,18 @@ async def admin_dashboard_kpis(request):
     return await sync_to_async(_compute)()
 
 
-@router.get("/admin/permissions", auth=AsyncAdminAuthBearer())
+@router.get("/v-ctrl-x9k/permissions", auth=AsyncAdminAuthBearer())
 async def list_permissions(request):
     return ALL_PERMISSIONS
 
 
-@router.get("/admin/roles", response=List[RoleOutSchema], auth=AsyncAdminAuthBearer())
+@router.get("/v-ctrl-x9k/roles", response=List[RoleOutSchema], auth=AsyncAdminAuthBearer())
 async def list_roles(request):
     def _fetch():
         roles = StaffRole.objects.annotate(user_count=Count("users")).order_by("id")
         return [
             {
-                "id": r.id,
+                "id": str(r.uid),
                 "code": r.code,
                 "name": r.name,
                 "description": r.description,
@@ -598,7 +696,7 @@ async def list_roles(request):
     return await sync_to_async(_fetch)()
 
 
-@router.post("/admin/roles", response={201: RoleOutSchema}, auth=AsyncAdminAuthBearer())
+@router.post("/v-ctrl-x9k/roles", response={201: RoleOutSchema}, auth=AsyncAdminAuthBearer())
 async def create_role(request, data: RoleWriteSchema):
     require_permission(request.auth, "roles.manage")
     code = slugify(data.code or data.name).replace("-", "_")
@@ -614,9 +712,9 @@ async def create_role(request, data: RoleWriteSchema):
         permissions=data.permissions,
         is_system=False,
     )
-    await record_audit(request.auth, "ROLE_CREATED", f"Rôle créé : {role.name}", "StaffRole", str(role.id))
+    await record_audit(request.auth, "ROLE_CREATED", f"Rôle créé : {role.name}", "StaffRole", str(role.uid))
     return 201, {
-        "id": role.id,
+        "id": str(role.uid),
         "code": role.code,
         "name": role.name,
         "description": role.description,
@@ -626,11 +724,12 @@ async def create_role(request, data: RoleWriteSchema):
     }
 
 
-@router.put("/admin/roles/{role_id}", response=RoleOutSchema, auth=AsyncAdminAuthBearer())
-async def update_role(request, role_id: int, data: RoleWriteSchema):
+@router.put("/v-ctrl-x9k/roles/{role_id}", response=RoleOutSchema, auth=AsyncAdminAuthBearer())
+async def update_role(request, role_id: str, data: RoleWriteSchema):
     require_permission(request.auth, "roles.manage")
+    role_uid = parse_uuid(role_id, "Rôle introuvable.")
     try:
-        role = await StaffRole.objects.aget(id=role_id)
+        role = await StaffRole.objects.aget(uid=role_uid)
     except StaffRole.DoesNotExist:
         raise HttpError(404, "Rôle introuvable.")
 
@@ -640,9 +739,9 @@ async def update_role(request, role_id: int, data: RoleWriteSchema):
         role.permissions = data.permissions
     await role.asave()
     user_count = await User.objects.filter(role_id=role.id).acount()
-    await record_audit(request.auth, "ROLE_UPDATED", f"Rôle mis à jour : {role.name}", "StaffRole", str(role.id))
+    await record_audit(request.auth, "ROLE_UPDATED", f"Rôle mis à jour : {role.name}", "StaffRole", str(role.uid))
     return {
-        "id": role.id,
+        "id": str(role.uid),
         "code": role.code,
         "name": role.name,
         "description": role.description,
@@ -652,22 +751,23 @@ async def update_role(request, role_id: int, data: RoleWriteSchema):
     }
 
 
-@router.delete("/admin/roles/{role_id}", auth=AsyncAdminAuthBearer())
-async def delete_role(request, role_id: int):
+@router.delete("/v-ctrl-x9k/roles/{role_id}", auth=AsyncAdminAuthBearer())
+async def delete_role(request, role_id: str):
     require_permission(request.auth, "roles.manage")
+    role_uid = parse_uuid(role_id, "Rôle introuvable.")
     try:
-        role = await StaffRole.objects.aget(id=role_id)
+        role = await StaffRole.objects.aget(uid=role_uid)
     except StaffRole.DoesNotExist:
         raise HttpError(404, "Rôle introuvable.")
     if role.is_system:
         raise HttpError(400, "Impossible de supprimer un rôle système.")
     name = role.name
     await role.adelete()
-    await record_audit(request.auth, "ROLE_DELETED", f"Rôle supprimé : {name}", "StaffRole", str(role_id))
+    await record_audit(request.auth, "ROLE_DELETED", f"Rôle supprimé : {name}", "StaffRole", str(role_uid))
     return {"deleted": True}
 
 
-@router.get("/admin/collaborators", response=List[UserOutSchema], auth=AsyncAdminAuthBearer())
+@router.get("/v-ctrl-x9k/collaborators", response=List[UserOutSchema], auth=AsyncAdminAuthBearer())
 async def list_collaborators(request):
     require_permission(request.auth, "team.manage")
     users = [
@@ -679,7 +779,7 @@ async def list_collaborators(request):
     return users
 
 
-@router.post("/admin/collaborators", response={201: UserOutSchema}, auth=AsyncAdminAuthBearer())
+@router.post("/v-ctrl-x9k/collaborators", response={201: UserOutSchema}, auth=AsyncAdminAuthBearer())
 async def create_collaborator(request, data: CollaboratorCreateSchema):
     require_permission(request.auth, "team.manage")
     email = data.email.strip().lower()
@@ -688,8 +788,9 @@ async def create_collaborator(request, data: CollaboratorCreateSchema):
 
     role = None
     if data.role_id:
+        role_uid = parse_uuid(data.role_id, "Rôle sélectionné introuvable.")
         try:
-            role = await StaffRole.objects.aget(id=data.role_id)
+            role = await StaffRole.objects.aget(uid=role_uid)
         except StaffRole.DoesNotExist:
             raise HttpError(400, "Rôle sélectionné introuvable.")
 
@@ -712,16 +813,17 @@ async def create_collaborator(request, data: CollaboratorCreateSchema):
         "COLLABORATOR_CREATED",
         f"Collaborateur créé : {user.email} ({role.name if role else 'Sans rôle'})",
         "User",
-        str(user.id),
+        str(user.uid),
     )
     return 201, _serialize_user(user)
 
 
-@router.put("/admin/collaborators/{collab_id}", response=UserOutSchema, auth=AsyncAdminAuthBearer())
-async def update_collaborator(request, collab_id: int, data: CollaboratorUpdateSchema):
+@router.put("/v-ctrl-x9k/collaborators/{collab_id}", response=UserOutSchema, auth=AsyncAdminAuthBearer())
+async def update_collaborator(request, collab_id: str, data: CollaboratorUpdateSchema):
     require_permission(request.auth, "team.manage")
+    collab_uid = parse_uuid(collab_id, "Collaborateur introuvable.")
     try:
-        user = await User.objects.select_related("role").aget(id=collab_id, account_type="COLLABORATOR")
+        user = await User.objects.select_related("role").aget(uid=collab_uid, account_type="COLLABORATOR")
     except User.DoesNotExist:
         raise HttpError(404, "Collaborateur introuvable.")
 
@@ -734,8 +836,9 @@ async def update_collaborator(request, collab_id: int, data: CollaboratorUpdateS
     if data.job_title is not None:
         user.job_title = data.job_title.strip()
     if data.role_id is not None:
+        role_uid = parse_uuid(data.role_id, "Rôle introuvable.")
         try:
-            user.role = await StaffRole.objects.aget(id=data.role_id)
+            user.role = await StaffRole.objects.aget(uid=role_uid)
         except StaffRole.DoesNotExist:
             raise HttpError(400, "Rôle introuvable.")
     if data.extra_permissions is not None:
@@ -754,16 +857,17 @@ async def update_collaborator(request, collab_id: int, data: CollaboratorUpdateS
         "COLLABORATOR_UPDATED",
         f"Collaborateur mis à jour : {user.email}",
         "User",
-        str(user.id),
+        str(user.uid),
     )
     return _serialize_user(user)
 
 
-@router.post("/admin/collaborators/{collab_id}/reset-2fa", response=UserOutSchema, auth=AsyncAdminAuthBearer())
-async def reset_collaborator_2fa(request, collab_id: int):
+@router.post("/v-ctrl-x9k/collaborators/{collab_id}/reset-2fa", response=UserOutSchema, auth=AsyncAdminAuthBearer())
+async def reset_collaborator_2fa(request, collab_id: str):
     require_permission(request.auth, "team.manage")
+    collab_uid = parse_uuid(collab_id, "Collaborateur introuvable.")
     try:
-        user = await User.objects.select_related("role").aget(id=collab_id, account_type="COLLABORATOR")
+        user = await User.objects.select_related("role").aget(uid=collab_uid, account_type="COLLABORATOR")
     except User.DoesNotExist:
         raise HttpError(404, "Collaborateur introuvable.")
     user.is_2fa_enabled = False
@@ -775,29 +879,30 @@ async def reset_collaborator_2fa(request, collab_id: int):
         "COLLABORATOR_2FA_RESET",
         f"2FA réinitialisée pour {user.email}",
         "User",
-        str(user.id),
+        str(user.uid),
     )
     return _serialize_user(user)
 
 
-@router.delete("/admin/collaborators/{collab_id}", auth=AsyncAdminAuthBearer())
-async def delete_collaborator(request, collab_id: int):
+@router.delete("/v-ctrl-x9k/collaborators/{collab_id}", auth=AsyncAdminAuthBearer())
+async def delete_collaborator(request, collab_id: str):
     require_permission(request.auth, "team.manage")
-    if collab_id == request.auth.id:
+    collab_uid = parse_uuid(collab_id, "Collaborateur introuvable.")
+    if collab_uid == request.auth.uid:
         raise HttpError(400, "Vous ne pouvez pas supprimer votre propre compte.")
     try:
-        user = await User.objects.aget(id=collab_id, account_type="COLLABORATOR")
+        user = await User.objects.aget(uid=collab_uid, account_type="COLLABORATOR")
     except User.DoesNotExist:
         raise HttpError(404, "Collaborateur introuvable.")
     if user.is_superuser:
         raise HttpError(400, "Impossible de supprimer le compte Super Admin principal.")
     email = user.email
     await user.adelete()
-    await record_audit(request.auth, "COLLABORATOR_DELETED", f"Collaborateur supprimé : {email}", "User", str(collab_id))
+    await record_audit(request.auth, "COLLABORATOR_DELETED", f"Collaborateur supprimé : {email}", "User", str(collab_uid))
     return {"deleted": True}
 
 
-@router.get("/admin/customers", response=List[CustomerSummarySchema], auth=AsyncAdminAuthBearer())
+@router.get("/v-ctrl-x9k/customers", response=List[CustomerSummarySchema], auth=AsyncAdminAuthBearer())
 async def list_customers(request):
     require_permission(request.auth, "customers.view")
 
@@ -819,7 +924,7 @@ async def list_customers(request):
             cnt, spent = order_stats.get(u.id, (0, 0))
             out.append(
                 {
-                    "id": u.id,
+                    "id": str(u.uid),
                     "email": u.email,
                     "first_name": u.first_name,
                     "last_name": u.last_name,
@@ -840,11 +945,12 @@ async def list_customers(request):
     return await sync_to_async(_fetch)()
 
 
-@router.post("/admin/customers/{customer_id}/toggle-active", auth=AsyncAdminAuthBearer())
-async def toggle_customer_active(request, customer_id: int):
+@router.post("/v-ctrl-x9k/customers/{customer_id}/toggle-active", auth=AsyncAdminAuthBearer())
+async def toggle_customer_active(request, customer_id: str):
     require_permission(request.auth, "customers.manage")
+    cust_uid = parse_uuid(customer_id, "Client introuvable.")
     try:
-        user = await User.objects.aget(id=customer_id, account_type="CLIENT")
+        user = await User.objects.aget(uid=cust_uid, account_type="CLIENT")
     except User.DoesNotExist:
         raise HttpError(404, "Client introuvable.")
     user.is_active = not user.is_active
@@ -855,14 +961,24 @@ async def toggle_customer_active(request, customer_id: int):
         "CUSTOMER_STATUS_CHANGED",
         f"Compte client {user.email} {status_label}",
         "User",
-        str(user.id),
+        str(user.uid),
     )
-    return {"id": user.id, "is_active": user.is_active}
+    return {"id": str(user.uid), "is_active": user.is_active}
 
 
 # ============================================================================
 # 6. NOTIFICATIONS (CLOCHE CLIENT & CLOCHE ADMIN FILTRÉE PAR PERMISSIONS RBAC)
 # ============================================================================
+
+def _rewrite_admin_link(link: str) -> str:
+    if not link:
+        return ""
+    if link == "/admin":
+        return "/obsidian-atelier-x9k"
+    if link.startswith("/admin/"):
+        return "/obsidian-atelier-x9k" + link[len("/admin"):]
+    return link
+
 
 @router.get("/notifications", response=NotificationListOutSchema, auth=AsyncAuthBearer())
 async def list_client_notifications(request):
@@ -876,7 +992,7 @@ async def list_client_notifications(request):
             unread += 1
         items.append(
             {
-                "id": n.id,
+                "id": str(n.uid),
                 "audience": n.audience,
                 "category": n.category,
                 "title": n.title,
@@ -890,10 +1006,11 @@ async def list_client_notifications(request):
 
 
 @router.post("/notifications/{notif_id}/read", auth=AsyncAuthBearer())
-async def mark_client_notification_read(request, notif_id: int):
+async def mark_client_notification_read(request, notif_id: str):
     user = request.auth
+    notif_uid = parse_uuid(notif_id, "Notification introuvable.")
     updated = await Notification.objects.filter(
-        id=notif_id, audience="CLIENT", recipient_id=user.id
+        uid=notif_uid, audience="CLIENT", recipient_id=user.id
     ).aupdate(is_read=True)
     if not updated:
         raise HttpError(404, "Notification introuvable.")
@@ -909,7 +1026,7 @@ async def mark_all_client_notifications_read(request):
     return {"ok": True}
 
 
-@router.get("/admin/notifications", response=NotificationListOutSchema, auth=AsyncAdminAuthBearer())
+@router.get("/v-ctrl-x9k/notifications", response=NotificationListOutSchema, auth=AsyncAdminAuthBearer())
 async def list_admin_notifications(request):
     user = request.auth
     qs = Notification.objects.filter(audience="ADMIN").filter(
@@ -919,8 +1036,6 @@ async def list_admin_notifications(request):
     items = []
     unread = 0
     async for n in qs:
-        # Sécurité RBAC stricte : un collaborateur sans la permission requise
-        # ne voit NI la notification NI son lien de redirection
         if n.required_permission and not user.has_estle_perm(n.required_permission):
             continue
         is_read = n.is_read_for(user.id)
@@ -928,12 +1043,12 @@ async def list_admin_notifications(request):
             unread += 1
         items.append(
             {
-                "id": n.id,
+                "id": str(n.uid),
                 "audience": n.audience,
                 "category": n.category,
                 "title": n.title,
                 "message": n.message,
-                "link": n.link,
+                "link": _rewrite_admin_link(n.link),
                 "is_read": is_read,
                 "created_at": n.created_at,
             }
@@ -943,11 +1058,12 @@ async def list_admin_notifications(request):
     return {"unread_count": unread, "items": items}
 
 
-@router.post("/admin/notifications/{notif_id}/read", auth=AsyncAdminAuthBearer())
-async def mark_admin_notification_read(request, notif_id: int):
+@router.post("/v-ctrl-x9k/notifications/{notif_id}/read", auth=AsyncAdminAuthBearer())
+async def mark_admin_notification_read(request, notif_id: str):
     user = request.auth
+    notif_uid = parse_uuid(notif_id, "Notification introuvable.")
     try:
-        n = await Notification.objects.aget(id=notif_id, audience="ADMIN")
+        n = await Notification.objects.aget(uid=notif_uid, audience="ADMIN")
     except Notification.DoesNotExist:
         raise HttpError(404, "Notification introuvable.")
     if n.recipient_id is not None and n.recipient_id != user.id:
@@ -967,7 +1083,7 @@ async def mark_admin_notification_read(request, notif_id: int):
     return {"ok": True}
 
 
-@router.post("/admin/notifications/read-all", auth=AsyncAdminAuthBearer())
+@router.post("/v-ctrl-x9k/notifications/read-all", auth=AsyncAdminAuthBearer())
 async def mark_all_admin_notifications_read(request):
     user = request.auth
     qs = Notification.objects.filter(audience="ADMIN").filter(
@@ -989,12 +1105,12 @@ async def mark_all_admin_notifications_read(request):
     return {"ok": True}
 
 
-@router.get("/admin/audit-logs", response=List[AuditLogOutSchema], auth=AsyncAdminAuthBearer())
+@router.get("/v-ctrl-x9k/audit-logs", response=List[AuditLogOutSchema], auth=AsyncAdminAuthBearer())
 async def list_audit_logs(request):
     require_permission(request.auth, "audit.view")
     return [
         {
-            "id": log.id,
+            "id": str(log.uid),
             "actor_email": log.actor_email,
             "action": log.action,
             "target_type": log.target_type,
@@ -1005,3 +1121,77 @@ async def list_audit_logs(request):
         }
         async for log in AuditLog.objects.all().order_by("-created_at")[:100]
     ]
+
+
+# ============================================================================
+# MOT DE PASSE OUBLIÉ & RÉINITIALISATION
+# ============================================================================
+
+class ForgotPasswordSchema(Schema):
+    email: str
+
+
+class ResetPasswordSchema(Schema):
+    token: str
+    new_password: str
+
+
+@router.post("/forgot-password")
+async def forgot_password(request, payload: ForgotPasswordSchema):
+    import secrets
+    from datetime import timedelta
+    from django.utils import timezone
+    from .models import PasswordResetToken
+
+    email = payload.email.strip().lower()
+    if not email:
+        raise HttpError(400, "Veuillez renseigner votre adresse e-mail.")
+
+    user = await User.objects.filter(email=email, is_active=True).afirst()
+    if not user:
+        return {
+            "ok": True,
+            "message": "Si un compte existe pour cette adresse, un lien de réinitialisation a été généré.",
+        }
+
+    token = secrets.token_urlsafe(32)
+    expires_at = timezone.now() + timedelta(hours=1)
+    await PasswordResetToken.objects.acreate(
+        user=user,
+        token=token,
+        expires_at=expires_at,
+    )
+    frontend_url = os.getenv("FRONTEND_URL", "http://localhost:3000").rstrip("/")
+    reset_url = f"{frontend_url}/reset-password?token={token}"
+    subject, html_body = render_password_reset_email(user.full_name, reset_url)
+    await send_brevo_email(to=user.email, subject=subject, html_body=html_body)
+    return {
+        "ok": True,
+        "message": "Un lien sécurisé de réinitialisation a été envoyé à votre adresse e-mail (valable 1 heure).",
+    }
+
+
+@router.post("/reset-password")
+async def reset_password(request, payload: ResetPasswordSchema):
+    from django.utils import timezone
+    from .models import PasswordResetToken
+
+    token = payload.token.strip()
+    new_password = payload.new_password
+    if not token or len(new_password) < 8:
+        raise HttpError(400, "Jeton invalide ou mot de passe trop court (8 caractères minimum).")
+
+    rec = await PasswordResetToken.objects.select_related("user").filter(
+        token=token,
+        used=False,
+        expires_at__gt=timezone.now(),
+    ).afirst()
+    if not rec:
+        raise HttpError(400, "Ce lien de réinitialisation est invalide ou a expiré.")
+
+    user = rec.user
+    user.set_password(new_password)
+    await user.asave(update_fields=["password"])
+    rec.used = True
+    await rec.asave(update_fields=["used"])
+    return {"ok": True, "message": "Votre mot de passe a été mis à jour avec succès."}

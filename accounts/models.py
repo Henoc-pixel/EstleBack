@@ -1,3 +1,4 @@
+import uuid
 from django.contrib.auth.models import AbstractBaseUser, BaseUserManager, PermissionsMixin
 from django.db import models
 
@@ -14,7 +15,8 @@ ALL_PERMISSIONS = [
     {"code": "reviews.manage", "label": "Modérer & valider les avis clients", "group": "Clients"},
     {"code": "team.manage", "label": "Créer & gérer les collaborateurs", "group": "Équipe & Accès"},
     {"code": "roles.manage", "label": "Créer & modifier les rôles et permissions", "group": "Équipe & Accès"},
-    {"code": "settings.manage", "label": "Gérer les paiements & textes CMS", "group": "Configuration"},
+    {"code": "settings.manage", "label": "Gérer les paiements & configuration générale", "group": "Configuration"},
+    {"code": "cms.manage", "label": "Gérer le CMS (Textes, Annonces, Ruban & FAQ)", "group": "Configuration"},
     {"code": "audit.view", "label": "Consulter le journal d'audit", "group": "Sécurité"},
 ]
 
@@ -22,6 +24,7 @@ ALL_PERMISSION_CODES = [p["code"] for p in ALL_PERMISSIONS]
 
 
 class StaffRole(models.Model):
+    uid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
     code = models.SlugField(max_length=60, unique=True, db_index=True)
     name = models.CharField(max_length=120)
     description = models.CharField(max_length=255, blank=True)
@@ -66,6 +69,7 @@ class CustomUserManager(BaseUserManager):
 
 
 class CustomUser(AbstractBaseUser, PermissionsMixin):
+    uid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
     class AccountTypeChoices(models.TextChoices):
         CLIENT = "CLIENT", "Client"
         COLLABORATOR = "COLLABORATOR", "Collaborateur"
@@ -143,6 +147,7 @@ class CustomUser(AbstractBaseUser, PermissionsMixin):
 
 
 class CustomerAddress(models.Model):
+    uid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
     user = models.ForeignKey(
         CustomUser,
         related_name="addresses",
@@ -171,6 +176,7 @@ class CustomerAddress(models.Model):
 
 
 class AuditLog(models.Model):
+    uid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
     actor = models.ForeignKey(
         CustomUser,
         null=True,
@@ -196,6 +202,7 @@ class AuditLog(models.Model):
 
 
 class Notification(models.Model):
+    uid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
     class AudienceChoices(models.TextChoices):
         CLIENT = "CLIENT", "Client"
         ADMIN = "ADMIN", "Administration"
@@ -246,3 +253,39 @@ class Notification(models.Model):
 
     def __str__(self):
         return f"[{self.audience}/{self.category}] {self.title}"
+
+
+class PasswordResetToken(models.Model):
+    uid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
+    user = models.ForeignKey(
+        CustomUser,
+        related_name="password_reset_tokens",
+        on_delete=models.CASCADE,
+    )
+    token = models.CharField(max_length=128, unique=True, db_index=True)
+    expires_at = models.DateTimeField(db_index=True)
+    used = models.BooleanField(default=False, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"Reset({self.user.email}) used={self.used}"
+
+
+class EmailVerificationCode(models.Model):
+    uid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
+    email = models.EmailField(db_index=True)
+    code = models.CharField(max_length=6)
+    expires_at = models.DateTimeField(db_index=True)
+    attempts = models.PositiveSmallIntegerField(default=0)
+    used = models.BooleanField(default=False, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"OTP({self.email}) used={self.used}"
+

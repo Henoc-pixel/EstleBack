@@ -4,6 +4,12 @@ from django.db import models
 
 
 class Collection(models.Model):
+    uid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
+    class ThemePresetChoices(models.TextChoices):
+        LIGHT = "LIGHT", "Clair Éditorial (Défaut)"
+        STREETWEAR = "STREETWEAR", "Streetwear Contraste"
+        GOTHIC = "GOTHIC", "Gothique Obsidienne"
+
     code = models.CharField(max_length=50, default="01 — STREETWEAR")
     name = models.CharField(max_length=150)
     slug = models.SlugField(max_length=180, unique=True, db_index=True)
@@ -12,10 +18,17 @@ class Collection(models.Model):
     editorial_quote = models.CharField(max_length=255, blank=True)
     hero_image = models.URLField(max_length=500)
     secondary_image = models.URLField(max_length=500, blank=True)
+    theme_preset = models.CharField(
+        max_length=20,
+        choices=ThemePresetChoices.choices,
+        default=ThemePresetChoices.LIGHT,
+        db_index=True,
+    )
     accent_color = models.CharField(max_length=20, default="#0E2920")
     showcase_index = models.PositiveSmallIntegerField(default=1, db_index=True)
     shader_type = models.CharField(max_length=40, default="cloth")
     is_featured = models.BooleanField(default=True)
+    is_active = models.BooleanField(default=True, db_index=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -28,6 +41,7 @@ class Collection(models.Model):
 
 
 class Product(models.Model):
+    uid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
     class CategoryChoices(models.TextChoices):
         STREETWEAR = "STREETWEAR", "01 — STREETWEAR"
         MEN = "MEN", "02 — MEN"
@@ -76,8 +90,8 @@ class Product(models.Model):
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
-        verbose_name = "Pièce ESTLE"
-        verbose_name_plural = "Pièces ESTLE"
+        verbose_name = "Pièce ETSLE"
+        verbose_name_plural = "Pièces ETSLE"
         ordering = ["-is_featured", "-created_at"]
 
     def __str__(self):
@@ -85,6 +99,7 @@ class Product(models.Model):
 
 
 class ProductImage(models.Model):
+    uid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
     class ViewTypeChoices(models.TextChoices):
         FRONT = "FRONT", "Vue de Face"
         BACK = "BACK", "Vue de Dos"
@@ -107,6 +122,7 @@ class ProductImage(models.Model):
 
 
 class ProductVariant(models.Model):
+    uid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
     product = models.ForeignKey(Product, related_name="variants", on_delete=models.CASCADE)
     size = models.CharField(max_length=15, db_index=True)  # S, M, L, XL, XXL, OS
     color_name = models.CharField(max_length=60, default="Obsidian Black", db_index=True)
@@ -123,6 +139,7 @@ class ProductVariant(models.Model):
 
 
 class PaymentMethodConfig(models.Model):
+    uid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
     code = models.CharField(max_length=30, unique=True)  # WAVE, ORANGE_MONEY, MTN_MOMO, CARD
     name = models.CharField(max_length=100)
     description = models.CharField(max_length=255)
@@ -140,18 +157,26 @@ class PaymentMethodConfig(models.Model):
 
 
 class SiteContent(models.Model):
+    uid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
     key = models.CharField(max_length=80, unique=True, db_index=True)
+    section = models.CharField(max_length=40, default="GENERAL", db_index=True)
     title = models.CharField(max_length=255)
     subtitle = models.CharField(max_length=255, blank=True)
     body = models.TextField()
     cta_label = models.CharField(max_length=100, blank=True)
+    display_order = models.PositiveSmallIntegerField(default=0)
+    is_active = models.BooleanField(default=True, db_index=True)
     updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["section", "display_order", "key"]
 
     def __str__(self):
         return f"CMS [{self.key}] — {self.title}"
 
 
 class Order(models.Model):
+    uid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
     class StatusChoices(models.TextChoices):
         PENDING = "PENDING", "En attente"
         CONFIRMED = "CONFIRMED", "Confirmée"
@@ -184,6 +209,8 @@ class Order(models.Model):
     longitude = models.FloatField(null=True, blank=True)
     payment_method = models.CharField(max_length=30, default="WAVE")
     payment_reference = models.CharField(max_length=120, blank=True)
+    payment_gateway_ref = models.CharField(max_length=160, blank=True)
+    payment_checkout_url = models.URLField(max_length=600, blank=True)
     payment_status = models.CharField(
         max_length=20,
         choices=PaymentStatusChoices.choices,
@@ -195,6 +222,8 @@ class Order(models.Model):
         default=StatusChoices.CONFIRMED,
         db_index=True,
     )
+    promo_code = models.CharField(max_length=40, blank=True)
+    discount_fcfa = models.PositiveIntegerField(default=0)
     subtotal_fcfa = models.PositiveIntegerField(default=0)
     shipping_fee_fcfa = models.PositiveIntegerField(default=2000)
     total_fcfa = models.PositiveIntegerField(default=0)
@@ -204,13 +233,13 @@ class Order(models.Model):
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
-        verbose_name = "Commande ESTLE"
-        verbose_name_plural = "Commandes ESTLE"
+        verbose_name = "Commande ETSLE"
+        verbose_name_plural = "Commandes ETSLE"
         ordering = ["-created_at"]
 
     def save(self, *args, **kwargs):
         if not self.order_number:
-            self.order_number = f"ESTLE-CI-{uuid.uuid4().hex[:8].upper()}"
+            self.order_number = f"ETSLE-CI-{uuid.uuid4().hex[:8].upper()}"
         super().save(*args, **kwargs)
 
     def __str__(self):
@@ -218,6 +247,7 @@ class Order(models.Model):
 
 
 class OrderItem(models.Model):
+    uid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
     order = models.ForeignKey(Order, related_name="items", on_delete=models.CASCADE)
     product = models.ForeignKey(Product, null=True, on_delete=models.SET_NULL)
     variant = models.ForeignKey(ProductVariant, null=True, on_delete=models.SET_NULL)
@@ -235,6 +265,15 @@ class OrderItem(models.Model):
 
 
 class Look(models.Model):
+    uid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
+    collection = models.ForeignKey(
+        Collection,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="looks",
+        db_index=True,
+    )
     code = models.CharField(max_length=50, default="LOOK 01", db_index=True)
     title = models.CharField(max_length=200)
     season = models.CharField(max_length=150, default="AW26 • ABIDJAN STUDIO")
@@ -256,6 +295,7 @@ class Look(models.Model):
 
 
 class LookPiece(models.Model):
+    uid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
     class RoleChoices(models.TextChoices):
         TOP = "TOP", "HAUT"
         OUTERWEAR = "OUTERWEAR", "OUTERWEAR / VESTE"
@@ -293,6 +333,7 @@ class LookPiece(models.Model):
 
 
 class ProductReview(models.Model):
+    uid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
     class StatusChoices(models.TextChoices):
         PENDING = "PENDING", "En attente de validation"
         APPROVED = "APPROVED", "Validé & Publié"
@@ -348,4 +389,324 @@ class ProductReview(models.Model):
 
     def __str__(self):
         return f"{self.product.name} — {self.rating}★ ({self.status})"
+
+
+class PromoCode(models.Model):
+    uid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
+    class DiscountTypeChoices(models.TextChoices):
+        PERCENT = "PERCENT", "Pourcentage (%)"
+        FIXED = "FIXED", "Montant fixe (FCFA)"
+        FREE_SHIPPING = "FREE_SHIPPING", "Livraison offerte"
+
+    code = models.CharField(max_length=40, unique=True, db_index=True)
+    description = models.CharField(max_length=255, blank=True)
+    discount_type = models.CharField(
+        max_length=20,
+        choices=DiscountTypeChoices.choices,
+        default=DiscountTypeChoices.PERCENT,
+    )
+    discount_value = models.PositiveIntegerField(default=10)
+    min_order_fcfa = models.PositiveIntegerField(default=0)
+    max_uses = models.PositiveIntegerField(default=0)  # 0 = illimité
+    uses_count = models.PositiveIntegerField(default=0)
+    expires_at = models.DateTimeField(null=True, blank=True)
+    is_active = models.BooleanField(default=True, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        verbose_name = "Code Promo"
+        verbose_name_plural = "Codes Promo"
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"{self.code} ({self.discount_type}: {self.discount_value})"
+
+
+class WishlistItem(models.Model):
+    uid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        related_name="wishlist_items",
+        on_delete=models.CASCADE,
+        db_index=True,
+    )
+    product = models.ForeignKey(
+        Product,
+        related_name="wishlisted_by",
+        on_delete=models.CASCADE,
+        db_index=True,
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = ("user", "product")
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"{self.user} ♥ {self.product.name}"
+
+
+class ReturnRequest(models.Model):
+    uid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
+    class TypeChoices(models.TextChoices):
+        EXCHANGE = "EXCHANGE", "Échange de taille / pièce"
+        REFUND = "REFUND", "Retour & Remboursement"
+
+    class StatusChoices(models.TextChoices):
+        PENDING = "PENDING", "En attente"
+        APPROVED = "APPROVED", "Approuvée"
+        REJECTED = "REJECTED", "Refusée"
+        COMPLETED = "COMPLETED", "Terminée"
+
+    order = models.ForeignKey(
+        Order,
+        related_name="return_requests",
+        on_delete=models.CASCADE,
+        db_index=True,
+    )
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        related_name="return_requests",
+        on_delete=models.SET_NULL,
+    )
+    request_type = models.CharField(
+        max_length=20,
+        choices=TypeChoices.choices,
+        default=TypeChoices.EXCHANGE,
+    )
+    reason = models.CharField(max_length=200)
+    desired_size = models.CharField(max_length=20, blank=True)
+    details = models.TextField(blank=True)
+    status = models.CharField(
+        max_length=20,
+        choices=StatusChoices.choices,
+        default=StatusChoices.PENDING,
+        db_index=True,
+    )
+    admin_note = models.CharField(max_length=255, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "Demande de Retour / Échange"
+        verbose_name_plural = "Demandes de Retour / Échange"
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"RMA #{self.id} — {self.order.order_number} ({self.status})"
+
+
+class StockAlert(models.Model):
+    uid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
+    product = models.ForeignKey(
+        Product,
+        related_name="stock_alerts",
+        on_delete=models.CASCADE,
+        db_index=True,
+    )
+    size = models.CharField(max_length=20, blank=True)
+    email = models.EmailField()
+    phone = models.CharField(max_length=40, blank=True)
+    notified = models.BooleanField(default=False, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"Alerte {self.email} → {self.product.name} ({self.size or 'ALL'})"
+
+
+class NewsletterSubscriber(models.Model):
+    uid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
+    email = models.EmailField(unique=True, db_index=True)
+    source = models.CharField(max_length=60, default="footer")
+    is_active = models.BooleanField(default=True, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return self.email
+
+
+class SiteAnnouncement(models.Model):
+    uid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
+    class StyleChoices(models.TextChoices):
+        MARQUEE = "MARQUEE", "Ruban défilant (Marquee)"
+        BANNER = "BANNER", "Bandeau fixe (Banner)"
+        POPUP = "POPUP", "Fenêtre Promo (Pop-up)"
+
+    class ThemeChoices(models.TextChoices):
+        OBSIDIAN = "OBSIDIAN", "Noir Obsidienne & Or"
+        PINE = "PINE", "Vert Sapin & Or"
+        GOLD = "GOLD", "Or Antique & Noir"
+        CRIMSON = "CRIMSON", "Carmin Couture & Ivoire"
+
+    class PlacementChoices(models.TextChoices):
+        GLOBAL = "GLOBAL", "Tout le site"
+        HOME = "HOME", "Page d'accueil uniquement"
+        SHOP = "SHOP", "Boutique & Collections"
+
+    title = models.CharField(max_length=80, default="ANNONCE")
+    message = models.CharField(max_length=320)
+    link_url = models.CharField(max_length=255, blank=True)
+    link_label = models.CharField(max_length=80, blank=True)
+    display_style = models.CharField(
+        max_length=20,
+        choices=StyleChoices.choices,
+        default=StyleChoices.MARQUEE,
+        db_index=True,
+    )
+    theme_color = models.CharField(
+        max_length=20,
+        choices=ThemeChoices.choices,
+        default=ThemeChoices.OBSIDIAN,
+    )
+    placement = models.CharField(
+        max_length=20,
+        choices=PlacementChoices.choices,
+        default=PlacementChoices.GLOBAL,
+    )
+    display_order = models.PositiveSmallIntegerField(default=0)
+    is_active = models.BooleanField(default=True, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        verbose_name = "Annonce / Ruban Promo"
+        verbose_name_plural = "Annonces & Rubans Promo"
+        ordering = ["display_order", "-created_at"]
+
+    def __str__(self):
+        return f"[{self.display_style}] {self.title}: {self.message[:40]}"
+
+
+class FaqItem(models.Model):
+    uid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
+    question = models.CharField(max_length=260)
+    answer = models.TextField()
+    category = models.CharField(max_length=40, default="GÉNÉRAL")
+    display_order = models.PositiveSmallIntegerField(default=0, db_index=True)
+    is_active = models.BooleanField(default=True, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        verbose_name = "Question FAQ"
+        verbose_name_plural = "Questions FAQ"
+        ordering = ["display_order", "id"]
+
+    def __str__(self):
+        return f"[{self.category}] {self.question[:60]}"
+
+
+class BrandNewsPost(models.Model):
+    uid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
+
+    class CategoryChoices(models.TextChoices):
+        ARRIVAGE = "ARRIVAGE", "Nouvel Arrivage / Drop"
+        EVENEMENT = "EVENEMENT", "Show & Défilé"
+        BOUTIQUE = "BOUTIQUE", "Showroom & Boutique"
+        ANNONCE = "ANNONCE", "Annonce Maison"
+        COLLAB = "COLLAB", "Collaboration & Presse"
+
+    category = models.CharField(
+        max_length=20,
+        choices=CategoryChoices.choices,
+        default=CategoryChoices.ANNONCE,
+        db_index=True,
+    )
+    title = models.CharField(max_length=180)
+    excerpt = models.CharField(max_length=320)
+    body = models.TextField(blank=True)
+    image_url = models.CharField(max_length=600, blank=True)
+    event_date = models.CharField(max_length=80, blank=True)
+    location = models.CharField(max_length=120, blank=True)
+    cta_label = models.CharField(max_length=80, blank=True)
+    cta_url = models.CharField(max_length=255, blank=True)
+    is_featured = models.BooleanField(default=False, db_index=True)
+    display_order = models.PositiveSmallIntegerField(default=0, db_index=True)
+    is_active = models.BooleanField(default=True, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        verbose_name = "Actualité / Événement Maison"
+        verbose_name_plural = "Actualités & Événements Maison"
+        ordering = ["-is_featured", "display_order", "-created_at"]
+
+    def __str__(self):
+        return f"[{self.category}] {self.title[:50]}"
+
+
+class CompanySettings(models.Model):
+    """Coordonnées globales de la Maison ETSLE pilotées depuis le CMS Studio."""
+
+    uid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
+    company_name = models.CharField(max_length=120, default="ETSLE")
+    contact_email = models.EmailField(
+        max_length=180,
+        default="conciergerie@estle.ci",
+        help_text="E-mail public affiché sur le site (Contact, Factures, Mentions légales).",
+    )
+    form_recipient_email = models.CharField(
+        max_length=400,
+        default="estlecotedivoire@gmail.com",
+        help_text="E-mail(s) de réception des formulaires (Contact, alertes commandes/retours). Séparer par virgule si plusieurs.",
+    )
+    phone_display = models.CharField(
+        max_length=60,
+        default="+225 07 00 00 00 00",
+        help_text="Numéro de téléphone affiché sur le site.",
+    )
+    whatsapp_number = models.CharField(
+        max_length=30,
+        default="2250700000000",
+        help_text="Numéro WhatsApp international sans '+' ni espaces (utilisé par le bouton flottant WhatsApp).",
+    )
+    whatsapp_message = models.CharField(
+        max_length=320,
+        default="Bonjour la Conciergerie ETSLE, je souhaite obtenir un renseignement.",
+        help_text="Message pré-rempli lors du clic sur le bouton flottant WhatsApp.",
+    )
+    address = models.CharField(
+        max_length=255,
+        default="Cocody — Riviera / Zone 4, Abidjan, Côte d'Ivoire",
+        help_text="Adresse complète du Showroom (page Contact).",
+    )
+    short_address = models.CharField(
+        max_length=200,
+        default="Cocody Riviera, Abidjan, Côte d'Ivoire",
+        help_text="Adresse courte (Footer, Factures PDF, Mentions légales).",
+    )
+    gps_coordinates = models.CharField(
+        max_length=80,
+        default="5.3599° N, 4.0083° W",
+    )
+    opening_hours = models.CharField(
+        max_length=160,
+        default="Lun – Sam : 10h00 – 19h30 GMT",
+    )
+    instagram_handle = models.CharField(max_length=80, default="@etsle.official", blank=True)
+    instagram_url = models.CharField(max_length=300, default="", blank=True)
+    tiktok_handle = models.CharField(max_length=80, default="@etsle.official", blank=True)
+    tiktok_url = models.CharField(max_length=300, default="", blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "Coordonnées de l'entreprise"
+        verbose_name_plural = "Coordonnées de l'entreprise"
+
+    def __str__(self):
+        return f"Coordonnées {self.company_name}"
+
+    @classmethod
+    def get_solo(cls) -> "CompanySettings":
+        obj = cls.objects.first()
+        if obj is None:
+            obj = cls.objects.create()
+        return obj
+
+
 

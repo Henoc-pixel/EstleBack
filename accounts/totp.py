@@ -44,7 +44,7 @@ def verify_totp_code(secret: str, code: str, window: int = 1, step: int = 30) ->
     return False
 
 
-def build_otpauth_uri(email: str, secret: str, issuer: str = "ESTLE") -> str:
+def build_otpauth_uri(email: str, secret: str, issuer: str = "ETSLE") -> str:
     label = urllib.parse.quote(f"{issuer}:{email}")
     params = urllib.parse.urlencode(
         {

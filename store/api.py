@@ -1,13 +1,24 @@
+import os
 import uuid
 from datetime import timedelta
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 from asgiref.sync import sync_to_async
+from django.conf import settings
 from django.db import transaction
 from django.db.models import Avg, Count, Q
 from django.utils import timezone
 from django.utils.text import slugify
-from ninja import Router
+from ninja import File, Router, UploadedFile
 from ninja.errors import HttpError
+from core.mailer import (
+    fire_and_forget_email,
+    render_newsletter_welcome_email,
+    render_order_confirmation_email,
+    render_rma_email,
+    render_stock_alert_email,
+)
+from core.uid_utils import get_optional_by_uid, parse_uuid
 from accounts.auth_helpers import (
     AsyncAdminAuthBearer,
     AsyncAuthBearer,
@@ -18,7 +29,11 @@ from accounts.auth_helpers import (
 )
 from django.contrib.auth import get_user_model
 from .models import (
+    BrandNewsPost,
     Collection,
+    CompanySettings,
+    FaqItem,
+    NewsletterSubscriber,
     Order,
     OrderItem,
     PaymentMethodConfig,
@@ -26,34 +41,59 @@ from .models import (
     ProductImage,
     ProductReview,
     ProductVariant,
+    PromoCode,
+    ReturnRequest,
+    SiteAnnouncement,
     SiteContent,
+    StockAlert,
+    WishlistItem,
     Look,
     LookPiece,
 )
+from .payments import init_payment_session, verify_wave_signature
 from .schemas import (
     AdminCollectionWriteSchema,
     AdminLookWriteSchema,
     AdminOrderStatusPatchSchema,
     AdminPaymentToggleSchema,
     AdminProductWriteSchema,
+    AdminReturnPatchSchema,
     AdminReviewModerateSchema,
     AdminSiteContentPatchSchema,
     AdminVariantStockPatchSchema,
+    BrandNewsOutSchema,
+    BrandNewsWriteSchema,
     CollectionDetailSchema,
     CollectionSchema,
+    CompanySettingsOutSchema,
+    CompanySettingsWriteSchema,
+    FaqItemOutSchema,
+    FaqItemWriteSchema,
     LookOutSchema,
+    NewsletterOutSchema,
+    NewsletterSubscribeSchema,
     OrderCreateSchema,
     OrderOutSchema,
+    OrderTrackInSchema,
     PaymentMethodConfigSchema,
     ProductReviewsSummarySchema,
     ProductSchema,
+    PromoCodeOutSchema,
+    PromoCodeWriteSchema,
+    PromoValidateInSchema,
+    PromoValidateOutSchema,
+    ReturnRequestCreateSchema,
+    ReturnRequestOutSchema,
     ReviewCreateSchema,
     ReviewOutSchema,
+    SiteAnnouncementOutSchema,
+    SiteAnnouncementWriteSchema,
     SiteContentSchema,
+    StockAlertCreateSchema,
 )
 
 User = get_user_model()
-router = Router(tags=["ESTLE Storefront & Admin API"])
+router = Router(tags=["ETSLE Storefront & Admin API"])
 
 
 async def _get_rating_stats_map(product_ids: List[int]) -> Dict[int, Tuple[float, int]]:
@@ -106,8 +146,8 @@ async def _serialize_product(
     secondary_image = images[1].image_url if len(images) > 1 else primary_image
 
     return {
-        "id": p.id,
-        "collection_id": p.collection_id,
+        "id": str(p.uid),
+        "collection_id": str(p.collection.uid),
         "collection_name": p.collection.name,
         "collection_slug": p.collection.slug,
         "category": p.category,
@@ -135,7 +175,7 @@ async def _serialize_product(
         "images": images,
         "variants": [
             {
-                "id": v.id,
+                "id": str(v.uid),
                 "size": v.size,
                 "color_name": v.color_name,
                 "color_hex": v.color_hex,
@@ -149,9 +189,25 @@ async def _serialize_product(
 
 
 async def _serialize_order(order: Order) -> dict:
-    items = [it async for it in OrderItem.objects.filter(order_id=order.id).order_by("id")]
+    items_qs = OrderItem.objects.filter(order_id=order.id).select_related("product", "variant").order_by("id")
+    items = [
+        {
+            "id": str(it.uid),
+            "product_id": str(it.product.uid) if it.product else None,
+            "variant_id": str(it.variant.uid) if it.variant else None,
+            "product_name": it.product_name,
+            "product_slug": it.product_slug,
+            "image_url": it.image_url,
+            "size": it.size,
+            "color_name": it.color_name,
+            "unit_price_fcfa": it.unit_price_fcfa,
+            "quantity": it.quantity,
+            "subtotal_fcfa": it.subtotal_fcfa,
+        }
+        async for it in items_qs
+    ]
     return {
-        "id": order.id,
+        "id": str(order.uid),
         "order_number": order.order_number,
         "email": order.email,
         "full_name": order.full_name,
@@ -165,8 +221,12 @@ async def _serialize_order(order: Order) -> dict:
         "longitude": order.longitude,
         "payment_method": order.payment_method,
         "payment_reference": order.payment_reference,
+        "payment_gateway_ref": order.payment_gateway_ref,
+        "payment_checkout_url": order.payment_checkout_url,
         "payment_status": order.payment_status,
         "status": order.status,
+        "promo_code": order.promo_code,
+        "discount_fcfa": order.discount_fcfa,
         "subtotal_fcfa": order.subtotal_fcfa,
         "shipping_fee_fcfa": order.shipping_fee_fcfa,
         "total_fcfa": order.total_fcfa,
@@ -188,14 +248,14 @@ async def _serialize_look(look: Look, index: int) -> dict:
     async for p in pieces_qs:
         prod = p.product
         prod_data = await _serialize_product(prod) if prod else None
-        display_name = prod.name if prod else (p.fallback_name or "Pièce ESTLE")
+        display_name = prod.name if prod else (p.fallback_name or "Pièce ETSLE")
         display_price = prod.price_fcfa if prod else p.fallback_price_fcfa
         display_img = prod_data["primary_image"] if prod_data else (p.fallback_image or "")
 
         pieces_data.append({
-            "id": p.id,
+            "id": str(p.uid),
             "role": p.role,
-            "product_id": prod.id if prod else None,
+            "product_id": str(prod.uid) if prod else None,
             "product_slug": prod.slug if prod else None,
             "name": display_name,
             "price_fcfa": display_price,
@@ -203,9 +263,22 @@ async def _serialize_look(look: Look, index: int) -> dict:
             "product": prod_data,
         })
 
+    col_uid = None
+    col_name = None
+    col_slug = None
+    if look.collection_id:
+        col_obj = await Collection.objects.filter(id=look.collection_id).only("uid", "name", "slug").afirst()
+        if col_obj:
+            col_uid = str(col_obj.uid)
+            col_name = col_obj.name
+            col_slug = col_obj.slug
+
     return {
-        "id": look.id,
+        "id": str(look.uid),
         "index": index,
+        "collection_id": col_uid,
+        "collection_name": col_name,
+        "collection_slug": col_slug,
         "code": look.code,
         "title": look.title,
         "season": look.season,
@@ -283,31 +356,39 @@ async def get_product(request, slug: str):
     try:
         p = await Product.objects.select_related("collection").aget(slug=slug, is_active=True)
     except Product.DoesNotExist:
-        raise HttpError(404, "Pièce ESTLE introuvable.")
+        raise HttpError(404, "Pièce ETSLE introuvable.")
     return await _serialize_product(p)
+
+
+async def _serialize_collection(c: Collection) -> dict:
+    product_count = await Product.objects.filter(collection_id=c.id, is_active=True).acount()
+    look_count = await Look.objects.filter(collection_id=c.id, is_active=True).acount()
+    return {
+        "id": str(c.uid),
+        "code": c.code,
+        "name": c.name,
+        "slug": c.slug,
+        "subtitle": c.subtitle,
+        "description": c.description,
+        "editorial_quote": c.editorial_quote,
+        "hero_image": c.hero_image,
+        "secondary_image": c.secondary_image,
+        "theme_preset": c.theme_preset,
+        "accent_color": c.accent_color,
+        "showcase_index": c.showcase_index,
+        "shader_type": c.shader_type,
+        "is_featured": c.is_featured,
+        "is_active": c.is_active,
+        "product_count": product_count,
+        "look_count": look_count,
+    }
 
 
 @router.get("/collections", response=List[CollectionSchema])
 async def list_collections(request):
     out = []
-    async for c in Collection.objects.all().order_by("showcase_index", "id"):
-        count = await Product.objects.filter(collection_id=c.id, is_active=True).acount()
-        out.append({
-            "id": c.id,
-            "code": c.code,
-            "name": c.name,
-            "slug": c.slug,
-            "subtitle": c.subtitle,
-            "description": c.description,
-            "editorial_quote": c.editorial_quote,
-            "hero_image": c.hero_image,
-            "secondary_image": c.secondary_image,
-            "accent_color": c.accent_color,
-            "showcase_index": c.showcase_index,
-            "shader_type": c.shader_type,
-            "is_featured": c.is_featured,
-            "product_count": count,
-        })
+    async for c in Collection.objects.filter(is_active=True).order_by("showcase_index", "id"):
+        out.append(await _serialize_collection(c))
     return out
 
 
@@ -322,28 +403,42 @@ async def get_collection_detail(request, slug: str):
     async for p in Product.objects.filter(collection_id=c.id, is_active=True).select_related("collection").prefetch_related("images", "variants"):
         products.append(await _serialize_product(p))
 
-    return {
-        "id": c.id,
-        "code": c.code,
-        "name": c.name,
-        "slug": c.slug,
-        "subtitle": c.subtitle,
-        "description": c.description,
-        "editorial_quote": c.editorial_quote,
-        "hero_image": c.hero_image,
-        "secondary_image": c.secondary_image,
-        "accent_color": c.accent_color,
-        "showcase_index": c.showcase_index,
-        "shader_type": c.shader_type,
-        "is_featured": c.is_featured,
-        "product_count": len(products),
-        "products": products,
-    }
+    looks = []
+    look_qs = [l async for l in Look.objects.filter(collection_id=c.id, is_active=True).order_by("display_order", "id")]
+    for idx, lk in enumerate(look_qs):
+        looks.append(await _serialize_look(lk, idx))
+
+    base = await _serialize_collection(c)
+    base["product_count"] = len(products)
+    base["look_count"] = len(looks)
+    base["products"] = products
+    base["looks"] = looks
+    return base
 
 
 @router.get("/site-content", response=List[SiteContentSchema])
 async def list_site_content(request):
-    return [item async for item in SiteContent.objects.all().order_by("key")]
+    return [item async for item in SiteContent.objects.filter(is_active=True).order_by("section", "display_order", "key")]
+
+
+@router.get("/announcements", response=List[SiteAnnouncementOutSchema])
+async def list_public_announcements(request):
+    return [a async for a in SiteAnnouncement.objects.filter(is_active=True).order_by("display_order", "-created_at")]
+
+
+@router.get("/faqs", response=List[FaqItemOutSchema])
+async def list_public_faqs(request):
+    return [f async for f in FaqItem.objects.filter(is_active=True).order_by("display_order", "id")]
+
+
+@router.get("/brand-news", response=List[BrandNewsOutSchema])
+async def list_public_brand_news(request):
+    return [
+        n
+        async for n in BrandNewsPost.objects.filter(is_active=True).order_by(
+            "-is_featured", "display_order", "-created_at"
+        )
+    ]
 
 
 @router.get("/payment-methods", response=List[PaymentMethodConfigSchema])
@@ -368,23 +463,28 @@ def _execute_atomic_order(data: OrderCreateSchema, user_id: Optional[int]) -> Or
         prepared_items = []
 
         for req_item in data.items:
+            prod_uid = parse_uuid(req_item.product_id, "Pièce introuvable.")
             product = (
                 Product.objects.select_for_update()
-                .filter(id=req_item.product_id, is_active=True)
+                .filter(uid=prod_uid, is_active=True)
                 .first()
             )
             if not product:
-                raise HttpError(400, f"Pièce #{req_item.product_id} introuvable ou indisponible.")
+                raise HttpError(400, f"Pièce introuvable ou indisponible.")
             if product.is_out_of_stock_override:
                 raise HttpError(400, f"La pièce '{product.name}' est actuellement en rupture de stock.")
 
             variant = None
             if req_item.variant_id:
-                variant = (
-                    ProductVariant.objects.select_for_update()
-                    .filter(id=req_item.variant_id, product_id=product.id)
-                    .first()
-                )
+                try:
+                    var_uid = parse_uuid(req_item.variant_id)
+                    variant = (
+                        ProductVariant.objects.select_for_update()
+                        .filter(uid=var_uid, product_id=product.id)
+                        .first()
+                    )
+                except HttpError:
+                    variant = None
             if not variant:
                 variant = (
                     ProductVariant.objects.select_for_update()
@@ -426,7 +526,38 @@ def _execute_atomic_order(data: OrderCreateSchema, user_id: Optional[int]) -> Or
         shipping_fee = _calculate_shipping_fcfa(
             data.delivery_zone_type, data.city, data.commune, subtotal_fcfa
         )
-        total_fcfa = subtotal_fcfa + shipping_fee
+        discount_fcfa = 0
+        applied_promo_code = ""
+
+        if data.promo_code and data.promo_code.strip():
+            promo = PromoCode.objects.select_for_update().filter(
+                code=data.promo_code.strip().upper(),
+                is_active=True,
+            ).first()
+            if not promo:
+                raise HttpError(400, f"Code promo '{data.promo_code}' introuvable ou inactif.")
+            if promo.expires_at and promo.expires_at < timezone.now():
+                raise HttpError(400, f"Le code promo '{promo.code}' a expiré.")
+            if promo.max_uses > 0 and promo.uses_count >= promo.max_uses:
+                raise HttpError(400, f"Le code promo '{promo.code}' a atteint sa limite d'utilisation.")
+            if subtotal_fcfa < promo.min_order_fcfa:
+                raise HttpError(
+                    400,
+                    f"Montant minimum de {promo.min_order_fcfa:,} FCFA requis pour le code '{promo.code}'.".replace(",", " "),
+                )
+
+            if promo.discount_type == PromoCode.DiscountTypeChoices.PERCENT:
+                discount_fcfa = int(round(subtotal_fcfa * min(100, promo.discount_value) / 100))
+            elif promo.discount_type == PromoCode.DiscountTypeChoices.FIXED:
+                discount_fcfa = min(subtotal_fcfa, promo.discount_value)
+            elif promo.discount_type == PromoCode.DiscountTypeChoices.FREE_SHIPPING:
+                shipping_fee = 0
+
+            applied_promo_code = promo.code
+            promo.uses_count += 1
+            promo.save(update_fields=["uses_count"])
+
+        total_fcfa = max(0, subtotal_fcfa - discount_fcfa) + shipping_fee
 
         order = Order.objects.create(
             user_id=user_id,
@@ -444,11 +575,29 @@ def _execute_atomic_order(data: OrderCreateSchema, user_id: Optional[int]) -> Or
             payment_reference=data.payment_reference or f"{pm.code}-{uuid.uuid4().hex[:6].upper()}",
             payment_status=Order.PaymentStatusChoices.PAID,
             status=Order.StatusChoices.CONFIRMED,
+            promo_code=applied_promo_code,
+            discount_fcfa=discount_fcfa,
             subtotal_fcfa=subtotal_fcfa,
             shipping_fee_fcfa=shipping_fee,
             total_fcfa=total_fcfa,
             notes=data.notes,
         )
+
+        # Initialisation passerelle Wave / CinetPay (LIVE si clés configurées, sinon SANDBOX)
+        gw = init_payment_session(
+            payment_method=pm.code,
+            order_number=order.order_number,
+            amount_fcfa=total_fcfa,
+            customer_name=order.full_name,
+            customer_email=order.email,
+            customer_phone=order.phone,
+        )
+        order.payment_gateway_ref = gw.get("gateway_ref") or ""
+        order.payment_checkout_url = gw.get("checkout_url") or ""
+        if gw.get("mode") == "LIVE" and order.payment_checkout_url:
+            order.payment_status = Order.PaymentStatusChoices.PENDING
+            order.status = Order.StatusChoices.PENDING
+        order.save(update_fields=["payment_gateway_ref", "payment_checkout_url", "payment_status", "status"])
 
         for item in prepared_items:
             OrderItem.objects.create(order=order, **item)
@@ -477,7 +626,7 @@ async def create_order(request, data: OrderCreateSchema):
         category="ORDER",
         title=f"Nouvelle commande #{order.order_number}",
         message=f"{order.full_name} — {order.total_fcfa:,} FCFA ({order.commune}, {order.city}).".replace(",", " "),
-        link="/admin/orders",
+        link="/obsidian-atelier-x9k/orders",
     )
     if user_id:
         await create_notification(
@@ -488,6 +637,24 @@ async def create_order(request, data: OrderCreateSchema):
             message=f"Votre commande de {order.total_fcfa:,} FCFA est confirmée et en préparation à Abidjan.".replace(",", " "),
             link="/account?section=orders",
         )
+
+    # Envoi automatique de l'e-mail de confirmation client + alerte équipe via Brevo SMTP
+    site_url = os.getenv("FRONTEND_URL", "http://localhost:3000").rstrip("/")
+    order_items_list = [it async for it in OrderItem.objects.filter(order_id=order.id).order_by("id")]
+    c_subj, c_html = render_order_confirmation_email(order, order_items_list, site_url)
+    fire_and_forget_email(to=order.email, subject=c_subj, html_body=c_html)
+    company_cfg = await sync_to_async(CompanySettings.get_solo)()
+    team_emails = [
+        e.strip()
+        for e in (company_cfg.form_recipient_email or os.getenv("ESTLE_TEAM_EMAIL", "estlecotedivoire@gmail.com")).split(",")
+        if e.strip()
+    ]
+    fire_and_forget_email(
+        to=team_emails,
+        subject=f"[NOUVELLE COMMANDE] #{order.order_number} — {order.full_name}",
+        html_body=c_html,
+        reply_to=order.email,
+    )
     return 201, await _serialize_order(order)
 
 
@@ -500,36 +667,103 @@ async def list_my_orders(request):
     return orders
 
 
+@router.post("/orders/track", response=OrderOutSchema)
+async def track_order_public(request, data: OrderTrackInSchema):
+    num = data.order_number.strip().upper()
+    contact = data.contact.strip().lower()
+    order = await Order.objects.filter(order_number__iexact=num).afirst()
+    if not order:
+        raise HttpError(404, "Aucune commande trouvée avec ce numéro.")
+    clean_phone = "".join(ch for ch in order.phone if ch.isdigit())
+    clean_contact = "".join(ch for ch in contact if ch.isdigit())
+    email_match = order.email.lower() == contact
+    phone_match = bool(clean_contact and len(clean_contact) >= 6 and clean_contact in clean_phone)
+    if not (email_match or phone_match):
+        raise HttpError(403, "L'adresse e-mail ou le numéro de téléphone ne correspond pas à cette commande.")
+    return await _serialize_order(order)
+
+
+def _mask_email(email: str) -> str:
+    if "@" not in (email or ""):
+        return "***"
+    local, domain = email.split("@", 1)
+    prefix = local[:2] if len(local) > 2 else local[:1]
+    return f"{prefix}***@{domain}"
+
+
+def _mask_phone(phone: str) -> str:
+    digits = "".join(ch for ch in (phone or "") if ch.isdigit())
+    if len(digits) < 4:
+        return "***"
+    return f"***{digits[-4:]}"
+
+
 @router.get("/orders/{order_number}", response=OrderOutSchema)
 async def get_order_by_number(request, order_number: str):
     try:
         order = await Order.objects.aget(order_number=order_number)
     except Order.DoesNotExist:
         raise HttpError(404, "Commande introuvable.")
-    return await _serialize_order(order)
+
+    # Vérifier si l'appelant est le propriétaire authentifié ou un administrateur
+    is_owner_or_admin = False
+    auth_header = request.headers.get("Authorization", "")
+    if auth_header.startswith("Bearer "):
+        payload = decode_token(auth_header[7:].strip())
+        if payload and payload.get("sub"):
+            User = get_user_model()
+            caller = await User.objects.filter(id=payload["sub"], is_active=True).afirst()
+            if caller and (
+                caller.is_staff
+                or caller.is_superuser
+                or order.user_id == caller.id
+                or caller.email.lower() == order.email.lower()
+            ):
+                is_owner_or_admin = True
+
+    serialized = await _serialize_order(order)
+    if not is_owner_or_admin:
+        # Masquer les données personnelles sensibles pour tout visiteur non authentifié
+        serialized["email"] = _mask_email(serialized.get("email", ""))
+        serialized["phone"] = _mask_phone(serialized.get("phone", ""))
+        serialized["address"] = "Adresse protégée"
+    return serialized
 
 
 # ============================================================================
-# 3. ESPACE ADMINISTRATEUR SÉCURISÉ JWT (/api/v1/admin/...)
+# 3. ESPACE ADMINISTRATEUR SÉCURISÉ JWT (/api/v1/v-ctrl-x9k/...)
 # ============================================================================
 
-@router.get("/admin/products", response=List[ProductSchema], auth=AsyncAdminAuthBearer())
+@router.get("/v-ctrl-x9k/products", response=List[ProductSchema], auth=AsyncAdminAuthBearer())
 async def admin_list_products(request):
+    products = [
+        p
+        async for p in Product.objects.all()
+        .select_related("collection")
+        .prefetch_related("images", "variants")
+        .order_by("-created_at")
+    ]
+    rating_map = await _get_rating_stats_map([p.id for p in products])
     out = []
-    async for p in Product.objects.all().select_related("collection").order_by("-created_at"):
-        out.append(await _serialize_product(p))
+    for p in products:
+        out.append(await _serialize_product(p, rating_map=rating_map))
     return out
 
 
-@router.post("/admin/products", response={201: ProductSchema}, auth=AsyncAdminAuthBearer())
+@router.post("/v-ctrl-x9k/products", response={201: ProductSchema}, auth=AsyncAdminAuthBearer())
 async def admin_create_product(request, data: AdminProductWriteSchema):
+    col_uid = parse_uuid(data.collection_id, "Collection introuvable.")
+    col = await Collection.objects.filter(uid=col_uid).afirst()
+    if not col:
+        raise HttpError(400, "Collection introuvable.")
+
     slug = data.slug or slugify(data.name)
     if await Product.objects.filter(slug=slug).aexists():
         slug = f"{slug}-{uuid.uuid4().hex[:4]}"
 
-    sku = data.sku or f"ESTLE-{uuid.uuid4().hex[:6].upper()}"
+    sku = data.sku or f"ETSLE-{uuid.uuid4().hex[:6].upper()}"
     p = await Product.objects.acreate(
-        collection_id=data.collection_id,
+        collection=col,
         category=data.category,
         name=data.name,
         slug=slug,
@@ -557,9 +791,6 @@ async def admin_create_product(request, data: AdminProductWriteSchema):
             display_order=img.display_order or idx,
         )
 
-    variants_input = data.variants or [
-        AdminVariantStockPatchSchema(stock=10)  # fallback if empty
-    ]
     if data.variants:
         for v in data.variants:
             await ProductVariant.objects.acreate(
@@ -585,14 +816,20 @@ async def admin_create_product(request, data: AdminProductWriteSchema):
     return 201, await _serialize_product(p_full)
 
 
-@router.put("/admin/products/{product_id}", response=ProductSchema, auth=AsyncAdminAuthBearer())
-async def admin_update_product(request, product_id: int, data: AdminProductWriteSchema):
+@router.put("/v-ctrl-x9k/products/{product_id}", response=ProductSchema, auth=AsyncAdminAuthBearer())
+async def admin_update_product(request, product_id: str, data: AdminProductWriteSchema):
+    prod_uid = parse_uuid(product_id, "Produit introuvable.")
     try:
-        p = await Product.objects.aget(id=product_id)
+        p = await Product.objects.aget(uid=prod_uid)
     except Product.DoesNotExist:
         raise HttpError(404, "Produit introuvable.")
 
-    p.collection_id = data.collection_id
+    col_uid = parse_uuid(data.collection_id, "Collection introuvable.")
+    col = await Collection.objects.filter(uid=col_uid).afirst()
+    if not col:
+        raise HttpError(400, "Collection introuvable.")
+
+    p.collection = col
     p.category = data.category
     p.name = data.name
     p.price_fcfa = data.price_fcfa
@@ -636,10 +873,11 @@ async def admin_update_product(request, product_id: int, data: AdminProductWrite
     return await _serialize_product(p_full)
 
 
-@router.post("/admin/products/{product_id}/toggle-stock", response=ProductSchema, auth=AsyncAdminAuthBearer())
-async def admin_toggle_product_out_of_stock(request, product_id: int):
+@router.post("/v-ctrl-x9k/products/{product_id}/toggle-stock", response=ProductSchema, auth=AsyncAdminAuthBearer())
+async def admin_toggle_product_out_of_stock(request, product_id: str):
+    prod_uid = parse_uuid(product_id, "Produit introuvable.")
     try:
-        p = await Product.objects.select_related("collection").aget(id=product_id)
+        p = await Product.objects.select_related("collection").aget(uid=prod_uid)
     except Product.DoesNotExist:
         raise HttpError(404, "Produit introuvable.")
 
@@ -648,28 +886,46 @@ async def admin_toggle_product_out_of_stock(request, product_id: int):
     return await _serialize_product(p)
 
 
-@router.patch("/admin/variants/{variant_id}/stock", response=dict, auth=AsyncAdminAuthBearer())
-async def admin_update_variant_stock(request, variant_id: int, data: AdminVariantStockPatchSchema):
+@router.patch("/v-ctrl-x9k/variants/{variant_id}/stock", response=dict, auth=AsyncAdminAuthBearer())
+async def admin_update_variant_stock(request, variant_id: str, data: AdminVariantStockPatchSchema):
+    var_uid = parse_uuid(variant_id, "Variante introuvable.")
     try:
-        v = await ProductVariant.objects.aget(id=variant_id)
+        v = await ProductVariant.objects.aget(uid=var_uid)
     except ProductVariant.DoesNotExist:
         raise HttpError(404, "Variante introuvable.")
     v.stock = data.stock
     await v.asave(update_fields=["stock"])
-    return {"id": v.id, "stock": v.stock, "size": v.size, "color_name": v.color_name}
+    return {"id": str(v.uid), "stock": v.stock, "size": v.size, "color_name": v.color_name}
 
 
-@router.delete("/admin/products/{product_id}", response=dict, auth=AsyncAdminAuthBearer())
-async def admin_delete_product(request, product_id: int):
-    await Product.objects.filter(id=product_id).adelete()
-    return {"deleted": True, "id": product_id}
+@router.delete("/v-ctrl-x9k/products/{product_id}", response=dict, auth=AsyncAdminAuthBearer())
+async def admin_delete_product(request, product_id: str):
+    prod_uid = parse_uuid(product_id, "Produit introuvable.")
+    await Product.objects.filter(uid=prod_uid).adelete()
+    return {"deleted": True, "id": str(prod_uid)}
 
 
-@router.post("/admin/collections", response={201: CollectionSchema}, auth=AsyncAdminAuthBearer())
+PROTECTED_COLLECTION_SLUGS = {"streetwear", "gothique"}
+
+
+@router.get("/v-ctrl-x9k/collections", response=List[CollectionSchema], auth=AsyncAdminAuthBearer())
+async def admin_list_collections(request):
+    out = []
+    async for c in Collection.objects.all().order_by("showcase_index", "id"):
+        out.append(await _serialize_collection(c))
+    return out
+
+
+@router.post("/v-ctrl-x9k/collections", response={201: CollectionSchema}, auth=AsyncAdminAuthBearer())
 async def admin_create_collection(request, data: AdminCollectionWriteSchema):
+    require_permission(request.auth, "collections.manage")
     slug = data.slug or slugify(data.name)
     if await Collection.objects.filter(slug=slug).aexists():
         slug = f"{slug}-{uuid.uuid4().hex[:4]}"
+
+    preset = data.theme_preset.upper() if data.theme_preset else "LIGHT"
+    if preset not in ("LIGHT", "STREETWEAR", "GOTHIC"):
+        preset = "LIGHT"
 
     c = await Collection.objects.acreate(
         code=data.code,
@@ -680,69 +936,106 @@ async def admin_create_collection(request, data: AdminCollectionWriteSchema):
         editorial_quote=data.editorial_quote,
         hero_image=data.hero_image,
         secondary_image=data.secondary_image,
+        theme_preset=preset,
         accent_color=data.accent_color,
         showcase_index=data.showcase_index,
         shader_type=data.shader_type,
         is_featured=data.is_featured,
+        is_active=data.is_active,
     )
-    return 201, {
-        "id": c.id,
-        "code": c.code,
-        "name": c.name,
-        "slug": c.slug,
-        "subtitle": c.subtitle,
-        "description": c.description,
-        "editorial_quote": c.editorial_quote,
-        "hero_image": c.hero_image,
-        "secondary_image": c.secondary_image,
-        "accent_color": c.accent_color,
-        "showcase_index": c.showcase_index,
-        "shader_type": c.shader_type,
-        "is_featured": c.is_featured,
-        "product_count": 0,
-    }
+    await record_audit(
+        request.auth,
+        "COLLECTION_CREATED",
+        "Collection",
+        str(c.uid),
+        f"Création collection {c.name} ({c.theme_preset})",
+    )
+    return 201, await _serialize_collection(c)
 
 
-@router.put("/admin/collections/{collection_id}", response=CollectionSchema, auth=AsyncAdminAuthBearer())
-async def admin_update_collection(request, collection_id: int, data: AdminCollectionWriteSchema):
+@router.put("/v-ctrl-x9k/collections/{collection_id}", response=CollectionSchema, auth=AsyncAdminAuthBearer())
+async def admin_update_collection(request, collection_id: str, data: AdminCollectionWriteSchema):
+    require_permission(request.auth, "collections.manage")
+    col_uid = parse_uuid(collection_id, "Collection introuvable.")
     try:
-        c = await Collection.objects.aget(id=collection_id)
+        c = await Collection.objects.aget(uid=col_uid)
     except Collection.DoesNotExist:
         raise HttpError(404, "Collection introuvable.")
 
+    preset = data.theme_preset.upper() if data.theme_preset else "LIGHT"
+    if preset not in ("LIGHT", "STREETWEAR", "GOTHIC"):
+        preset = "LIGHT"
+
+    is_protected = c.slug in PROTECTED_COLLECTION_SLUGS
+
     c.code = data.code
     c.name = data.name
+    if not is_protected and data.slug and data.slug != c.slug:
+        candidate = slugify(data.slug)
+        if candidate and not await Collection.objects.filter(slug=candidate).exclude(id=c.id).aexists():
+            c.slug = candidate
     c.subtitle = data.subtitle
     c.description = data.description
     c.editorial_quote = data.editorial_quote
     c.hero_image = data.hero_image
     c.secondary_image = data.secondary_image
+    c.theme_preset = preset
     c.accent_color = data.accent_color
     c.showcase_index = data.showcase_index
     c.shader_type = data.shader_type
     c.is_featured = data.is_featured
+    c.is_active = True if is_protected else data.is_active
     await c.asave()
+    await record_audit(
+        request.auth,
+        "COLLECTION_UPDATED",
+        "Collection",
+        str(c.uid),
+        f"Modification collection {c.name} ({c.theme_preset})",
+    )
 
-    count = await Product.objects.filter(collection_id=c.id, is_active=True).acount()
-    return {
-        "id": c.id,
-        "code": c.code,
-        "name": c.name,
-        "slug": c.slug,
-        "subtitle": c.subtitle,
-        "description": c.description,
-        "editorial_quote": c.editorial_quote,
-        "hero_image": c.hero_image,
-        "secondary_image": c.secondary_image,
-        "accent_color": c.accent_color,
-        "showcase_index": c.showcase_index,
-        "shader_type": c.shader_type,
-        "is_featured": c.is_featured,
-        "product_count": count,
-    }
+    return await _serialize_collection(c)
 
 
-@router.get("/admin/orders", response=List[OrderOutSchema], auth=AsyncAdminAuthBearer())
+@router.delete("/v-ctrl-x9k/collections/{collection_id}", response=dict, auth=AsyncAdminAuthBearer())
+async def admin_delete_collection(request, collection_id: str):
+    require_permission(request.auth, "collections.manage")
+    col_uid = parse_uuid(collection_id, "Collection introuvable.")
+
+    @sync_to_async
+    def _delete():
+        with transaction.atomic():
+            col = Collection.objects.filter(uid=col_uid).first()
+            if not col:
+                raise HttpError(404, "Collection introuvable.")
+            if col.slug in PROTECTED_COLLECTION_SLUGS:
+                raise HttpError(
+                    403,
+                    f"La collection par défaut '{col.name}' est protégée et ne peut jamais être supprimée.",
+                )
+            Look.objects.filter(collection_id=col.id).update(collection=None)
+            fallback = Collection.objects.exclude(id=col.id).order_by("showcase_index", "id").first()
+            prod_count = Product.objects.filter(collection_id=col.id).count()
+            if prod_count > 0:
+                if not fallback:
+                    raise HttpError(400, "Impossible de supprimer la dernière collection contenant des produits.")
+                Product.objects.filter(collection_id=col.id).update(collection=fallback)
+            col_name = col.name
+            col.delete()
+            return {"deleted": True, "id": str(col_uid), "message": f"Collection '{col_name}' supprimée.", "col_name": col_name}
+
+    res = await _delete()
+    await record_audit(
+        request.auth,
+        "COLLECTION_DELETED",
+        "Collection",
+        str(col_uid),
+        f"Suppression collection {res['col_name']}",
+    )
+    return {"deleted": res["deleted"], "id": res["id"], "message": res["message"]}
+
+
+@router.get("/v-ctrl-x9k/orders", response=List[OrderOutSchema], auth=AsyncAdminAuthBearer())
 async def admin_list_orders(request):
     out = []
     async for o in Order.objects.all().order_by("-created_at"):
@@ -750,11 +1043,12 @@ async def admin_list_orders(request):
     return out
 
 
-@router.patch("/admin/orders/{order_id}/status", response=OrderOutSchema, auth=AsyncAdminAuthBearer())
-async def admin_update_order_status(request, order_id: int, data: AdminOrderStatusPatchSchema):
+@router.patch("/v-ctrl-x9k/orders/{order_id}/status", response=OrderOutSchema, auth=AsyncAdminAuthBearer())
+async def admin_update_order_status(request, order_id: str, data: AdminOrderStatusPatchSchema):
     require_permission(request.auth, "orders.manage")
+    ord_uid = parse_uuid(order_id, "Commande introuvable.")
     try:
-        o = await Order.objects.aget(id=order_id)
+        o = await Order.objects.aget(uid=ord_uid)
     except Order.DoesNotExist:
         raise HttpError(404, "Commande introuvable.")
 
@@ -768,8 +1062,8 @@ async def admin_update_order_status(request, order_id: int, data: AdminOrderStat
 
     if o.user_id and prev_status != data.status:
         status_messages = {
-            "CONFIRMED": ("Commande confirmée", f"Votre commande #{o.order_number} est confirmée par l'atelier ESTLE."),
-            "SHIPPING": ("Commande en cours de livraison", f"Votre coursier ESTLE est en route pour la commande #{o.order_number}."),
+            "CONFIRMED": ("Commande confirmée", f"Votre commande #{o.order_number} est confirmée par l'atelier ETSLE."),
+            "SHIPPING": ("Commande en cours de livraison", f"Votre coursier ETSLE est en route pour la commande #{o.order_number}."),
             "DELIVERED": (
                 "Commande livrée — Donnez votre avis",
                 f"Votre commande #{o.order_number} a été livrée ! Vous disposez de 30 jours pour noter chaque article individuellement.",
@@ -792,27 +1086,220 @@ async def admin_update_order_status(request, order_id: int, data: AdminOrderStat
     return await _serialize_order(o)
 
 
-@router.put("/admin/site-content/{key}", response=SiteContentSchema, auth=AsyncAdminAuthBearer())
+@router.get("/v-ctrl-x9k/site-content", response=List[SiteContentSchema], auth=AsyncAdminAuthBearer())
+async def admin_list_site_content(request):
+    return [item async for item in SiteContent.objects.all().order_by("section", "display_order", "key")]
+
+
+@router.put("/v-ctrl-x9k/site-content/{key}", response=SiteContentSchema, auth=AsyncAdminAuthBearer())
 async def admin_update_site_content(request, key: str, data: AdminSiteContentPatchSchema):
+    if not (request.auth.has_estle_perm("cms.manage") or request.auth.has_estle_perm("settings.manage")):
+        raise HttpError(403, "Permission 'cms.manage' requise.")
+    clean_key = slugify(key).replace("-", "_") or key.strip()
     item, created = await SiteContent.objects.aget_or_create(
-        key=key,
+        key=clean_key,
         defaults={
+            "section": data.section.upper() if data.section else "GENERAL",
             "title": data.title,
             "subtitle": data.subtitle,
             "body": data.body,
             "cta_label": data.cta_label,
+            "display_order": data.display_order,
+            "is_active": data.is_active,
         },
     )
     if not created:
+        item.section = data.section.upper() if data.section else item.section
         item.title = data.title
         item.subtitle = data.subtitle
         item.body = data.body
         item.cta_label = data.cta_label
+        item.display_order = data.display_order
+        item.is_active = data.is_active
         await item.asave()
+    await record_audit(
+        request.auth,
+        "CMS_CONTENT_SAVED",
+        "SiteContent",
+        clean_key,
+        f"CMS [{clean_key}] mis à jour",
+    )
     return item
 
 
-@router.patch("/admin/payment-methods/{code}", response=PaymentMethodConfigSchema, auth=AsyncAdminAuthBearer())
+@router.delete("/v-ctrl-x9k/site-content/{key}", auth=AsyncAdminAuthBearer())
+async def admin_delete_site_content(request, key: str):
+    require_permission(request.auth, "cms.manage")
+    deleted, _ = await SiteContent.objects.filter(key=key).adelete()
+    if not deleted:
+        raise HttpError(404, "Bloc CMS introuvable.")
+    await record_audit(request.auth, "CMS_CONTENT_DELETED", "SiteContent", key, f"Bloc CMS [{key}] supprimé")
+    return {"deleted": True, "key": key}
+
+
+@router.get("/v-ctrl-x9k/announcements", response=List[SiteAnnouncementOutSchema], auth=AsyncAdminAuthBearer())
+async def admin_list_announcements(request):
+    return [a async for a in SiteAnnouncement.objects.all().order_by("display_order", "-created_at")]
+
+
+@router.post("/v-ctrl-x9k/announcements", response={201: SiteAnnouncementOutSchema}, auth=AsyncAdminAuthBearer())
+async def admin_create_announcement(request, data: SiteAnnouncementWriteSchema):
+    require_permission(request.auth, "cms.manage")
+    a = await SiteAnnouncement.objects.acreate(
+        title=data.title.strip(),
+        message=data.message.strip(),
+        link_url=data.link_url.strip(),
+        link_label=data.link_label.strip(),
+        display_style=data.display_style,
+        theme_color=data.theme_color,
+        placement=data.placement,
+        display_order=data.display_order,
+        is_active=data.is_active,
+    )
+    await record_audit(request.auth, "ANNOUNCEMENT_CREATED", "SiteAnnouncement", str(a.uid), f"Annonce {a.title}")
+    return 201, a
+
+
+@router.put("/v-ctrl-x9k/announcements/{announcement_id}", response=SiteAnnouncementOutSchema, auth=AsyncAdminAuthBearer())
+async def admin_update_announcement(request, announcement_id: str, data: SiteAnnouncementWriteSchema):
+    require_permission(request.auth, "cms.manage")
+    ann_uid = parse_uuid(announcement_id, "Annonce introuvable.")
+    a = await SiteAnnouncement.objects.filter(uid=ann_uid).afirst()
+    if not a:
+        raise HttpError(404, "Annonce introuvable.")
+    a.title = data.title.strip()
+    a.message = data.message.strip()
+    a.link_url = data.link_url.strip()
+    a.link_label = data.link_label.strip()
+    a.display_style = data.display_style
+    a.theme_color = data.theme_color
+    a.placement = data.placement
+    a.display_order = data.display_order
+    a.is_active = data.is_active
+    await a.asave()
+    return a
+
+
+@router.delete("/v-ctrl-x9k/announcements/{announcement_id}", auth=AsyncAdminAuthBearer())
+async def admin_delete_announcement(request, announcement_id: str):
+    require_permission(request.auth, "cms.manage")
+    ann_uid = parse_uuid(announcement_id, "Annonce introuvable.")
+    await SiteAnnouncement.objects.filter(uid=ann_uid).adelete()
+    return {"deleted": True, "id": str(ann_uid)}
+
+
+@router.get("/v-ctrl-x9k/faqs", response=List[FaqItemOutSchema], auth=AsyncAdminAuthBearer())
+async def admin_list_faqs(request):
+    return [f async for f in FaqItem.objects.all().order_by("display_order", "id")]
+
+
+@router.post("/v-ctrl-x9k/faqs", response={201: FaqItemOutSchema}, auth=AsyncAdminAuthBearer())
+async def admin_create_faq(request, data: FaqItemWriteSchema):
+    require_permission(request.auth, "cms.manage")
+    f = await FaqItem.objects.acreate(
+        question=data.question.strip(),
+        answer=data.answer.strip(),
+        category=data.category.strip().upper() or "GÉNÉRAL",
+        display_order=data.display_order,
+        is_active=data.is_active,
+    )
+    await record_audit(request.auth, "FAQ_CREATED", "FaqItem", str(f.uid), f"FAQ {f.question[:40]}")
+    return 201, f
+
+
+@router.put("/v-ctrl-x9k/faqs/{faq_id}", response=FaqItemOutSchema, auth=AsyncAdminAuthBearer())
+async def admin_update_faq(request, faq_id: str, data: FaqItemWriteSchema):
+    require_permission(request.auth, "cms.manage")
+    faq_uid = parse_uuid(faq_id, "Question FAQ introuvable.")
+    f = await FaqItem.objects.filter(uid=faq_uid).afirst()
+    if not f:
+        raise HttpError(404, "Question FAQ introuvable.")
+    f.question = data.question.strip()
+    f.answer = data.answer.strip()
+    f.category = data.category.strip().upper() or "GÉNÉRAL"
+    f.display_order = data.display_order
+    f.is_active = data.is_active
+    await f.asave()
+    return f
+
+
+@router.delete("/v-ctrl-x9k/faqs/{faq_id}", auth=AsyncAdminAuthBearer())
+async def admin_delete_faq(request, faq_id: str):
+    require_permission(request.auth, "cms.manage")
+    faq_uid = parse_uuid(faq_id, "Question FAQ introuvable.")
+    await FaqItem.objects.filter(uid=faq_uid).adelete()
+    return {"deleted": True, "id": str(faq_uid)}
+
+
+@router.get("/v-ctrl-x9k/brand-news", response=List[BrandNewsOutSchema], auth=AsyncAdminAuthBearer())
+async def admin_list_brand_news(request):
+    return [
+        n
+        async for n in BrandNewsPost.objects.all().order_by(
+            "-is_featured", "display_order", "-created_at"
+        )
+    ]
+
+
+@router.post("/v-ctrl-x9k/brand-news", response={201: BrandNewsOutSchema}, auth=AsyncAdminAuthBearer())
+async def admin_create_brand_news(request, data: BrandNewsWriteSchema):
+    require_permission(request.auth, "cms.manage")
+    n = await BrandNewsPost.objects.acreate(
+        category=data.category,
+        title=data.title.strip(),
+        excerpt=data.excerpt.strip(),
+        body=data.body.strip(),
+        image_url=data.image_url.strip(),
+        event_date=data.event_date.strip(),
+        location=data.location.strip(),
+        cta_label=data.cta_label.strip(),
+        cta_url=data.cta_url.strip(),
+        is_featured=data.is_featured,
+        display_order=data.display_order,
+        is_active=data.is_active,
+    )
+    await record_audit(
+        request.auth,
+        "BRAND_NEWS_CREATED",
+        "BrandNewsPost",
+        str(n.uid),
+        f"Actualité Maison créée : {n.title[:50]}",
+    )
+    return 201, n
+
+
+@router.put("/v-ctrl-x9k/brand-news/{news_id}", response=BrandNewsOutSchema, auth=AsyncAdminAuthBearer())
+async def admin_update_brand_news(request, news_id: str, data: BrandNewsWriteSchema):
+    require_permission(request.auth, "cms.manage")
+    news_uid = parse_uuid(news_id, "Actualité introuvable.")
+    n = await BrandNewsPost.objects.filter(uid=news_uid).afirst()
+    if not n:
+        raise HttpError(404, "Actualité introuvable.")
+    n.category = data.category
+    n.title = data.title.strip()
+    n.excerpt = data.excerpt.strip()
+    n.body = data.body.strip()
+    n.image_url = data.image_url.strip()
+    n.event_date = data.event_date.strip()
+    n.location = data.location.strip()
+    n.cta_label = data.cta_label.strip()
+    n.cta_url = data.cta_url.strip()
+    n.is_featured = data.is_featured
+    n.display_order = data.display_order
+    n.is_active = data.is_active
+    await n.asave()
+    return n
+
+
+@router.delete("/v-ctrl-x9k/brand-news/{news_id}", auth=AsyncAdminAuthBearer())
+async def admin_delete_brand_news(request, news_id: str):
+    require_permission(request.auth, "cms.manage")
+    news_uid = parse_uuid(news_id, "Actualité introuvable.")
+    await BrandNewsPost.objects.filter(uid=news_uid).adelete()
+    return {"deleted": True, "id": str(news_uid)}
+
+
+@router.patch("/v-ctrl-x9k/payment-methods/{code}", response=PaymentMethodConfigSchema, auth=AsyncAdminAuthBearer())
 async def admin_toggle_payment_method(request, code: str, data: AdminPaymentToggleSchema):
     try:
         pm = await PaymentMethodConfig.objects.aget(code=code.upper())
@@ -833,15 +1320,20 @@ async def admin_toggle_payment_method(request, code: str, data: AdminPaymentTogg
 # ============================================================================
 
 @router.get("/looks", response=List[LookOutSchema])
-async def list_looks(request):
-    looks = [l async for l in Look.objects.filter(is_active=True).order_by("display_order", "id")]
+async def list_looks(request, collection_slug: Optional[str] = None):
+    qs = Look.objects.filter(is_active=True)
+    if collection_slug:
+        qs = qs.filter(collection__slug=collection_slug)
+    else:
+        qs = qs.filter(Q(collection__isnull=True) | Q(collection__slug__in=["streetwear", "gothique"]))
+    looks = [l async for l in qs.order_by("display_order", "id")]
     result = []
     for idx, look in enumerate(looks):
         result.append(await _serialize_look(look, idx))
     return result
 
 
-@router.get("/admin/looks", response=List[LookOutSchema], auth=AsyncAdminAuthBearer())
+@router.get("/v-ctrl-x9k/looks", response=List[LookOutSchema], auth=AsyncAdminAuthBearer())
 async def list_admin_looks(request):
     looks = [l async for l in Look.objects.all().order_by("display_order", "id")]
     result = []
@@ -850,12 +1342,15 @@ async def list_admin_looks(request):
     return result
 
 
-@router.post("/admin/looks", response={201: LookOutSchema}, auth=AsyncAdminAuthBearer())
+@router.post("/v-ctrl-x9k/looks", response={201: LookOutSchema}, auth=AsyncAdminAuthBearer())
 async def create_look(request, payload: AdminLookWriteSchema):
+    require_permission(request.auth, "looks.manage")
     @sync_to_async
     def _create():
         with transaction.atomic():
+            col_obj = get_optional_by_uid(Collection, payload.collection_id)
             look = Look.objects.create(
+                collection=col_obj,
                 code=payload.code,
                 title=payload.title,
                 season=payload.season,
@@ -866,10 +1361,11 @@ async def create_look(request, payload: AdminLookWriteSchema):
                 is_active=payload.is_active,
             )
             for idx, piece_data in enumerate(payload.pieces):
+                prod_obj = get_optional_by_uid(Product, piece_data.product_id)
                 LookPiece.objects.create(
                     look=look,
                     role=piece_data.role,
-                    product_id=piece_data.product_id,
+                    product=prod_obj,
                     fallback_name=piece_data.fallback_name,
                     fallback_price_fcfa=piece_data.fallback_price_fcfa,
                     fallback_image=piece_data.fallback_image,
@@ -883,15 +1379,18 @@ async def create_look(request, payload: AdminLookWriteSchema):
     return 201, data
 
 
-@router.put("/admin/looks/{look_id}", response=LookOutSchema, auth=AsyncAdminAuthBearer())
-async def update_look(request, look_id: int, payload: AdminLookWriteSchema):
+@router.put("/v-ctrl-x9k/looks/{look_id}", response=LookOutSchema, auth=AsyncAdminAuthBearer())
+async def update_look(request, look_id: str, payload: AdminLookWriteSchema):
+    require_permission(request.auth, "looks.manage")
+    look_uid = parse_uuid(look_id, "Look introuvable")
     @sync_to_async
     def _update():
         with transaction.atomic():
             try:
-                look = Look.objects.get(id=look_id)
+                look = Look.objects.get(uid=look_uid)
             except Look.DoesNotExist:
                 raise HttpError(404, "Look introuvable")
+            look.collection = get_optional_by_uid(Collection, payload.collection_id)
             look.code = payload.code
             look.title = payload.title
             look.season = payload.season
@@ -905,10 +1404,11 @@ async def update_look(request, look_id: int, payload: AdminLookWriteSchema):
             if payload.pieces is not None:
                 look.pieces.all().delete()
                 for idx, piece_data in enumerate(payload.pieces):
+                    prod_obj = get_optional_by_uid(Product, piece_data.product_id)
                     LookPiece.objects.create(
                         look=look,
                         role=piece_data.role,
-                        product_id=piece_data.product_id,
+                        product=prod_obj,
                         fallback_name=piece_data.fallback_name,
                         fallback_price_fcfa=piece_data.fallback_price_fcfa,
                         fallback_image=piece_data.fallback_image,
@@ -921,11 +1421,13 @@ async def update_look(request, look_id: int, payload: AdminLookWriteSchema):
     return await _serialize_look(look, count)
 
 
-@router.delete("/admin/looks/{look_id}", response=dict, auth=AsyncAdminAuthBearer())
-async def delete_look(request, look_id: int):
+@router.delete("/v-ctrl-x9k/looks/{look_id}", response=dict, auth=AsyncAdminAuthBearer())
+async def delete_look(request, look_id: str):
+    require_permission(request.auth, "looks.manage")
+    look_uid = parse_uuid(look_id, "Look introuvable")
     @sync_to_async
     def _delete():
-        deleted, _ = Look.objects.filter(id=look_id).delete()
+        deleted, _ = Look.objects.filter(uid=look_uid).delete()
         if not deleted:
             raise HttpError(404, "Look introuvable")
         return {"success": True, "message": "Look supprimé avec succès"}
@@ -948,8 +1450,8 @@ def _serialize_review(r: ProductReview, include_email: bool = False) -> dict:
         first_img = img_obj.image_url if img_obj else ""
 
     return {
-        "id": r.id,
-        "product_id": r.product_id,
+        "id": str(r.uid),
+        "product_id": str(r.product.uid),
         "product_name": r.product.name,
         "product_slug": r.product.slug,
         "product_image": first_img,
@@ -1046,7 +1548,7 @@ async def get_product_reviews(request, slug: str):
                     days_left = max(1, (deadline - now).days + 1)
                     eligible_items.append(
                         {
-                            "order_item_id": oi.id,
+                            "order_item_id": str(oi.uid),
                             "order_number": oi.order.order_number,
                             "size": oi.size,
                             "color_name": oi.color_name,
@@ -1077,11 +1579,12 @@ async def create_product_review(request, slug: str, data: ReviewCreateSchema):
         raise HttpError(404, "Article introuvable.")
 
     def _create():
+        oi_uid = parse_uuid(data.order_item_id, "Article de commande introuvable.")
         try:
             oi = (
                 OrderItem.objects.select_related("order")
                 .filter(Q(order__user_id=user.id) | Q(order__email__iexact=user.email))
-                .get(id=data.order_item_id, product_id=product.id)
+                .get(uid=oi_uid, product_id=product.id)
             )
         except OrderItem.DoesNotExist:
             raise HttpError(
@@ -1130,13 +1633,13 @@ async def create_product_review(request, slug: str, data: ReviewCreateSchema):
         category="REVIEW",
         title=f"Nouvel avis à valider ({data.rating}★) — {product.name}",
         message=f"{created_data['author_name']} a laissé un avis sur {product.name} (Commande #{created_data['order_number']}).",
-        link="/admin/reviews",
+        link="/obsidian-atelier-x9k/reviews",
     )
 
     return 201, created_data
 
 
-@router.get("/admin/reviews", response=List[ReviewOutSchema], auth=AsyncAdminAuthBearer())
+@router.get("/v-ctrl-x9k/reviews", response=List[ReviewOutSchema], auth=AsyncAdminAuthBearer())
 async def admin_list_reviews(request, status: Optional[str] = None):
     require_permission(request.auth, "reviews.manage")
 
@@ -1153,16 +1656,17 @@ async def admin_list_reviews(request, status: Optional[str] = None):
     return await sync_to_async(_fetch)()
 
 
-@router.patch("/admin/reviews/{review_id}", response=ReviewOutSchema, auth=AsyncAdminAuthBearer())
-async def admin_moderate_review(request, review_id: int, data: AdminReviewModerateSchema):
+@router.patch("/v-ctrl-x9k/reviews/{review_id}", response=ReviewOutSchema, auth=AsyncAdminAuthBearer())
+async def admin_moderate_review(request, review_id: str, data: AdminReviewModerateSchema):
     require_permission(request.auth, "reviews.manage")
+    rev_uid = parse_uuid(review_id, "Avis introuvable.")
 
     def _moderate():
         try:
             rev = (
                 ProductReview.objects.select_related("user", "order", "product", "moderated_by")
                 .prefetch_related("product__images")
-                .get(id=review_id)
+                .get(uid=rev_uid)
             )
         except ProductReview.DoesNotExist:
             raise HttpError(404, "Avis introuvable.")
@@ -1179,9 +1683,9 @@ async def admin_moderate_review(request, review_id: int, data: AdminReviewModera
     await record_audit(
         request.auth,
         "REVIEW_MODERATED",
-        f"Avis #{rev.id} ({rev.rating}★ sur {rev.product.name}) → {rev.status}",
+        f"Avis {rev.rating}★ sur {rev.product.name} → {rev.status}",
         "ProductReview",
-        str(rev.id),
+        str(rev.uid),
     )
 
     if rev.status == ProductReview.StatusChoices.APPROVED:
@@ -1207,19 +1711,478 @@ async def admin_moderate_review(request, review_id: int, data: AdminReviewModera
     return serialized
 
 
-@router.delete("/admin/reviews/{review_id}", auth=AsyncAdminAuthBearer())
-async def admin_delete_review(request, review_id: int):
+@router.delete("/v-ctrl-x9k/reviews/{review_id}", auth=AsyncAdminAuthBearer())
+async def admin_delete_review(request, review_id: str):
     require_permission(request.auth, "reviews.manage")
-    deleted, _ = await ProductReview.objects.filter(id=review_id).adelete()
+    rev_uid = parse_uuid(review_id, "Avis introuvable.")
+    deleted, _ = await ProductReview.objects.filter(uid=rev_uid).adelete()
     if not deleted:
         raise HttpError(404, "Avis introuvable.")
     await record_audit(
         request.auth,
         "REVIEW_DELETED",
-        f"Avis #{review_id} supprimé",
+        f"Avis supprimé ({rev_uid})",
         "ProductReview",
-        str(review_id),
+        str(rev_uid),
     )
     return {"ok": True}
+
+
+# ============================================================================
+# 7. CODES PROMO, WISHLIST, SUIVI PUBLIC, RETOURS RMA, ALERTES STOCK, NEWSLETTER, UPLOAD & WEBHOOKS
+# ============================================================================
+
+@router.post("/promos/validate", response=PromoValidateOutSchema)
+async def validate_promo_code(request, data: PromoValidateInSchema):
+    code = data.code.strip().upper()
+    promo = await PromoCode.objects.filter(code=code, is_active=True).afirst()
+    if not promo:
+        return {
+            "valid": False,
+            "code": code,
+            "discount_type": "",
+            "discount_fcfa": 0,
+            "free_shipping": False,
+            "message": "Code promo invalide ou expiré.",
+        }
+    if promo.expires_at and promo.expires_at < timezone.now():
+        return {
+            "valid": False,
+            "code": promo.code,
+            "discount_type": promo.discount_type,
+            "discount_fcfa": 0,
+            "free_shipping": False,
+            "message": "Ce code promo a expiré.",
+        }
+    if promo.max_uses > 0 and promo.uses_count >= promo.max_uses:
+        return {
+            "valid": False,
+            "code": promo.code,
+            "discount_type": promo.discount_type,
+            "discount_fcfa": 0,
+            "free_shipping": False,
+            "message": "Ce code promo a atteint sa limite d'utilisation.",
+        }
+    if data.subtotal_fcfa < promo.min_order_fcfa:
+        return {
+            "valid": False,
+            "code": promo.code,
+            "discount_type": promo.discount_type,
+            "discount_fcfa": 0,
+            "free_shipping": False,
+            "message": f"Minimum d'achat requis : {promo.min_order_fcfa:,} FCFA.".replace(",", " "),
+        }
+
+    discount_fcfa = 0
+    free_shipping = False
+    if promo.discount_type == PromoCode.DiscountTypeChoices.PERCENT:
+        discount_fcfa = int(round(data.subtotal_fcfa * min(100, promo.discount_value) / 100))
+        msg = f"Réduction de -{promo.discount_value}% appliquée !"
+    elif promo.discount_type == PromoCode.DiscountTypeChoices.FIXED:
+        discount_fcfa = min(data.subtotal_fcfa, promo.discount_value)
+        msg = f"Réduction de -{discount_fcfa:,} FCFA appliquée !".replace(",", " ")
+    else:
+        free_shipping = True
+        msg = "Livraison offerte appliquée !"
+
+    return {
+        "valid": True,
+        "code": promo.code,
+        "discount_type": promo.discount_type,
+        "discount_fcfa": discount_fcfa,
+        "free_shipping": free_shipping,
+        "message": msg,
+    }
+
+
+@router.get("/v-ctrl-x9k/promos", response=List[PromoCodeOutSchema], auth=AsyncAdminAuthBearer())
+async def admin_list_promos(request):
+    require_permission(request.auth, "settings.manage")
+    return [p async for p in PromoCode.objects.all().order_by("-created_at")]
+
+
+@router.post("/v-ctrl-x9k/promos", response={201: PromoCodeOutSchema}, auth=AsyncAdminAuthBearer())
+async def admin_create_promo(request, data: PromoCodeWriteSchema):
+    require_permission(request.auth, "settings.manage")
+    code = data.code.strip().upper()
+    if await PromoCode.objects.filter(code=code).aexists():
+        raise HttpError(400, f"Le code promo '{code}' existe déjà.")
+    p = await PromoCode.objects.acreate(
+        code=code,
+        description=data.description,
+        discount_type=data.discount_type,
+        discount_value=data.discount_value,
+        min_order_fcfa=data.min_order_fcfa,
+        max_uses=data.max_uses,
+        expires_at=data.expires_at,
+        is_active=data.is_active,
+    )
+    await record_audit(request.auth, "PROMO_CREATED", f"Code promo {p.code}", "PromoCode", str(p.uid))
+    return 201, p
+
+
+@router.put("/v-ctrl-x9k/promos/{promo_id}", response=PromoCodeOutSchema, auth=AsyncAdminAuthBearer())
+async def admin_update_promo(request, promo_id: str, data: PromoCodeWriteSchema):
+    require_permission(request.auth, "settings.manage")
+    promo_uid = parse_uuid(promo_id, "Code promo introuvable.")
+    p = await PromoCode.objects.filter(uid=promo_uid).afirst()
+    if not p:
+        raise HttpError(404, "Code promo introuvable.")
+    p.code = data.code.strip().upper()
+    p.description = data.description
+    p.discount_type = data.discount_type
+    p.discount_value = data.discount_value
+    p.min_order_fcfa = data.min_order_fcfa
+    p.max_uses = data.max_uses
+    p.expires_at = data.expires_at
+    p.is_active = data.is_active
+    await p.asave()
+    return p
+
+
+@router.delete("/v-ctrl-x9k/promos/{promo_id}", auth=AsyncAdminAuthBearer())
+async def admin_delete_promo(request, promo_id: str):
+    require_permission(request.auth, "settings.manage")
+    promo_uid = parse_uuid(promo_id, "Code promo introuvable.")
+    await PromoCode.objects.filter(uid=promo_uid).adelete()
+    return {"deleted": True, "id": str(promo_uid)}
+
+
+# --- WISHLIST (LISTE D'ENVIES) ---
+@router.get("/wishlist", response=List[ProductSchema], auth=AsyncAuthBearer())
+async def get_my_wishlist(request):
+    items = [
+        w
+        async for w in WishlistItem.objects.filter(user_id=request.auth.id)
+        .select_related("product", "product__collection")
+        .prefetch_related("product__images", "product__variants")
+        .order_by("-created_at")
+    ]
+    out = []
+    for w in items:
+        if w.product and w.product.is_active:
+            out.append(await _serialize_product(w.product))
+    return out
+
+
+@router.post("/wishlist/toggle/{product_id}", auth=AsyncAuthBearer())
+async def toggle_wishlist_item(request, product_id: str):
+    prod_uid = parse_uuid(product_id, "Produit introuvable.")
+    product = await Product.objects.filter(uid=prod_uid, is_active=True).only("id", "uid").afirst()
+    if not product:
+        raise HttpError(404, "Produit introuvable.")
+    existing = await WishlistItem.objects.filter(
+        user_id=request.auth.id, product_id=product.id
+    ).afirst()
+    if existing:
+        await existing.adelete()
+        return {"wishlisted": False, "product_id": str(product.uid)}
+    await WishlistItem.objects.acreate(user_id=request.auth.id, product_id=product.id)
+    return {"wishlisted": True, "product_id": str(product.uid)}
+
+
+# --- DEMANDES DE RETOUR / ÉCHANGE (RMA) ---
+def _serialize_return(r: ReturnRequest) -> dict:
+    return {
+        "id": str(r.uid),
+        "order_id": str(r.order.uid),
+        "order_number": r.order.order_number,
+        "customer_name": r.order.full_name,
+        "customer_email": r.order.email,
+        "request_type": r.request_type,
+        "reason": r.reason,
+        "desired_size": r.desired_size,
+        "details": r.details,
+        "status": r.status,
+        "admin_note": r.admin_note,
+        "created_at": r.created_at,
+    }
+
+
+@router.post("/orders/{order_number}/return-request", response={201: ReturnRequestOutSchema}, auth=AsyncAuthBearer())
+async def create_return_request(request, order_number: str, data: ReturnRequestCreateSchema):
+    order = await Order.objects.filter(order_number=order_number, user_id=request.auth.id).afirst()
+    if not order:
+        raise HttpError(404, "Commande introuvable dans votre espace client.")
+    if order.status != Order.StatusChoices.DELIVERED:
+        raise HttpError(400, "Une demande de retour ou d'échange est possible uniquement après livraison.")
+    rma = await ReturnRequest.objects.acreate(
+        order=order,
+        user=request.auth,
+        request_type=data.request_type,
+        reason=data.reason.strip(),
+        desired_size=data.desired_size.strip(),
+        details=data.details.strip(),
+    )
+    await create_notification(
+        audience="ADMIN",
+        required_permission="orders.manage",
+        category="ORDER",
+        title=f"Demande {rma.request_type} — #{order.order_number}",
+        message=f"{order.full_name} : {rma.reason}",
+        link="/obsidian-atelier-x9k/orders",
+    )
+    rma.order = order
+    r_subj, r_html = render_rma_email(order.order_number, order.full_name, rma.request_type, rma.status, rma.reason)
+    fire_and_forget_email(to=order.email, subject=r_subj, html_body=r_html)
+    company_cfg = await sync_to_async(CompanySettings.get_solo)()
+    team_emails = [
+        e.strip()
+        for e in (company_cfg.form_recipient_email or os.getenv("ESTLE_TEAM_EMAIL", "estlecotedivoire@gmail.com")).split(",")
+        if e.strip()
+    ]
+    fire_and_forget_email(
+        to=team_emails,
+        subject=f"[RMA] {r_subj}",
+        html_body=r_html,
+        reply_to=order.email,
+    )
+    return 201, _serialize_return(rma)
+
+
+@router.get("/orders/my/returns", response=List[ReturnRequestOutSchema], auth=AsyncAuthBearer())
+async def list_my_returns(request):
+    return [
+        _serialize_return(r)
+        async for r in ReturnRequest.objects.filter(user_id=request.auth.id)
+        .select_related("order")
+        .order_by("-created_at")
+    ]
+
+
+@router.get("/v-ctrl-x9k/returns", response=List[ReturnRequestOutSchema], auth=AsyncAdminAuthBearer())
+async def admin_list_returns(request):
+    require_permission(request.auth, "orders.view")
+    return [
+        _serialize_return(r)
+        async for r in ReturnRequest.objects.all().select_related("order").order_by("-created_at")
+    ]
+
+
+@router.patch("/v-ctrl-x9k/returns/{return_id}", response=ReturnRequestOutSchema, auth=AsyncAdminAuthBearer())
+async def admin_update_return(request, return_id: str, data: AdminReturnPatchSchema):
+    require_permission(request.auth, "orders.manage")
+    ret_uid = parse_uuid(return_id, "Demande RMA introuvable.")
+    r = await ReturnRequest.objects.select_related("order").filter(uid=ret_uid).afirst()
+    if not r:
+        raise HttpError(404, "Demande RMA introuvable.")
+    r.status = data.status
+    r.admin_note = data.admin_note.strip()
+    await r.asave(update_fields=["status", "admin_note", "updated_at"])
+    if r.user_id:
+        await create_notification(
+            audience="CLIENT",
+            recipient_id=r.user_id,
+            category="ORDER",
+            title=f"Retour / Échange #{r.order.order_number} : {r.status}",
+            message=r.admin_note or f"Votre demande est désormais : {r.status}.",
+            link="/account",
+        )
+    r_subj, r_html = render_rma_email(r.order.order_number, r.order.full_name, r.request_type, r.status, r.admin_note)
+    fire_and_forget_email(to=r.order.email, subject=r_subj, html_body=r_html)
+    return _serialize_return(r)
+
+
+# --- ALERTES RETOUR EN STOCK ---
+@router.post("/stock-alerts", response={201: dict})
+async def create_stock_alert(request, data: StockAlertCreateSchema):
+    prod_uid = parse_uuid(data.product_id, "Produit introuvable.")
+    product = await Product.objects.filter(uid=prod_uid, is_active=True).only("id", "name").afirst()
+    if not product:
+        raise HttpError(404, "Produit introuvable.")
+    await StockAlert.objects.acreate(
+        product_id=product.id,
+        size=data.size.strip(),
+        email=data.email.strip().lower(),
+        phone=data.phone.strip(),
+    )
+    s_subj, s_html = render_stock_alert_email(product.name, data.size.strip())
+    fire_and_forget_email(to=data.email.strip().lower(), subject=s_subj, html_body=s_html)
+    return 201, {"ok": True, "message": "Vous serez prévenu dès le retour en stock de cette pièce."}
+
+
+# --- NEWSLETTER / CLUB PRIVÉ ---
+@router.post("/newsletter/subscribe", response={201: dict})
+async def subscribe_newsletter(request, data: NewsletterSubscribeSchema):
+    email = data.email.strip().lower()
+    sub, created = await NewsletterSubscriber.objects.aget_or_create(
+        email=email,
+        defaults={"source": data.source or "footer", "is_active": True},
+    )
+    if not created and not sub.is_active:
+        sub.is_active = True
+        await sub.asave(update_fields=["is_active"])
+    if created:
+        site_url = os.getenv("FRONTEND_URL", "http://localhost:3000").rstrip("/")
+        n_subj, n_html = render_newsletter_welcome_email(site_url)
+        fire_and_forget_email(to=email, subject=n_subj, html_body=n_html)
+    return 201, {
+        "ok": True,
+        "already_subscribed": not created,
+        "message": "Bienvenue au Club Privé ETSLE — un e-mail de confirmation vient de vous être envoyé.",
+    }
+
+
+@router.get("/v-ctrl-x9k/newsletter", response=List[NewsletterOutSchema], auth=AsyncAdminAuthBearer())
+async def admin_list_newsletter(request):
+    require_permission(request.auth, "customers.view")
+    return [s async for s in NewsletterSubscriber.objects.all().order_by("-created_at")]
+
+
+def _is_valid_image_bytes(content: bytes) -> bool:
+    if len(content) < 12:
+        return False
+    # JPEG, PNG, GIF, WEBP (RIFF....WEBP), AVIF (....ftyp)
+    if content[:3] == b"\xff\xd8\xff":
+        return True
+    if content[:8] == b"\x89PNG\r\n\x1a\n":
+        return True
+    if content[:6] in (b"GIF87a", b"GIF89a"):
+        return True
+    if content[:4] == b"RIFF" and content[8:12] == b"WEBP":
+        return True
+    if content[4:8] == b"ftyp":
+        return True
+    return False
+
+
+# --- UPLOAD D'IMAGES RÉEL POUR L'ADMIN (PRODUCTS / COLLECTIONS / LOOKS) ---
+@router.post("/v-ctrl-x9k/upload-image", auth=AsyncAdminAuthBearer())
+async def admin_upload_image(request, file: UploadedFile = File(...)):
+    allowed_ext = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif"}
+    ext = Path(file.name or "image.webp").suffix.lower()
+    if ext not in allowed_ext:
+        raise HttpError(400, "Format d'image non supporté (JPG, PNG, WEBP, AVIF uniquement).")
+
+    content = file.read()
+    if len(content) > 10 * 1024 * 1024:
+        raise HttpError(400, "Image trop lourde (10 Mo maximum).")
+    if not _is_valid_image_bytes(content):
+        raise HttpError(400, "Le fichier envoyé n'est pas une image valide.")
+
+    upload_dir = Path(settings.MEDIA_ROOT) / "uploads"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    filename = f"estle-{uuid.uuid4().hex[:12]}{ext}"
+    dest = upload_dir / filename
+    dest.write_bytes(content)
+    public_base = os.getenv("BACKEND_PUBLIC_URL", "http://127.0.0.1:8000").rstrip("/")
+    return {"url": f"{public_base}/media/uploads/{filename}", "filename": filename}
+
+
+# --- WEBHOOKS PAIEMENTS RÉELS WAVE CI & CINETPAY ---
+@router.post("/payments/webhook/wave")
+async def wave_payment_webhook(request):
+    import json as _json
+
+    raw = request.body
+    sig = request.headers.get("Wave-Signature", "")
+    if not verify_wave_signature(raw, sig):
+        raise HttpError(401, "Signature Wave invalide.")
+
+    try:
+        payload = _json.loads(raw.decode("utf-8"))
+    except Exception:
+        raise HttpError(400, "Payload JSON invalide.")
+
+    data = payload.get("data") or {}
+    order_number = data.get("client_reference") or ""
+    payment_status = (data.get("payment_status") or "").lower()
+    if order_number and payment_status in ("succeeded", "complete", "completed"):
+        order = await Order.objects.filter(order_number=order_number).afirst()
+        if order:
+            order.payment_status = Order.PaymentStatusChoices.PAID
+            if order.status == Order.StatusChoices.PENDING:
+                order.status = Order.StatusChoices.CONFIRMED
+            await order.asave(update_fields=["payment_status", "status"])
+    return {"received": True}
+
+
+@router.post("/payments/webhook/cinetpay")
+async def cinetpay_payment_webhook(request):
+    import json as _json
+
+    try:
+        payload = _json.loads(request.body.decode("utf-8"))
+    except Exception:
+        payload = dict(request.POST)
+
+    tx_id = payload.get("cpm_trans_id") or payload.get("transaction_id") or ""
+    status_code = str(payload.get("cpm_result") or payload.get("status") or "")
+    if tx_id and status_code in ("00", "ACCEPTED", "PAID"):
+        order = await Order.objects.filter(order_number=tx_id).afirst()
+        if order:
+            order.payment_status = Order.PaymentStatusChoices.PAID
+            if order.status == Order.StatusChoices.PENDING:
+                order.status = Order.StatusChoices.CONFIRMED
+            await order.asave(update_fields=["payment_status", "status"])
+    return {"received": True}
+
+
+# ============================================================================
+# 8. COORDONNÉES ENTREPRISE CMS (TÉLÉPHONE, WHATSAPP FLOTTANT, ADRESSE, MAIL FORMULAIRES)
+# ============================================================================
+
+def _clean_whatsapp_digits(raw: str) -> str:
+    digits = "".join(ch for ch in (raw or "") if ch.isdigit())
+    return digits or "2250700000000"
+
+
+@router.get("/company-settings", response=CompanySettingsOutSchema)
+async def get_company_settings(request):
+    return await sync_to_async(CompanySettings.get_solo)()
+
+
+@router.get(
+    "/v-ctrl-x9k/company-settings",
+    response=CompanySettingsOutSchema,
+    auth=AsyncAdminAuthBearer(),
+)
+async def admin_get_company_settings(request):
+    require_permission(request.auth, "cms.manage")
+    return await sync_to_async(CompanySettings.get_solo)()
+
+
+@router.put(
+    "/v-ctrl-x9k/company-settings",
+    response=CompanySettingsOutSchema,
+    auth=AsyncAdminAuthBearer(),
+)
+async def admin_update_company_settings(request, data: CompanySettingsWriteSchema):
+    require_permission(request.auth, "cms.manage")
+
+    def _save() -> CompanySettings:
+        obj = CompanySettings.get_solo()
+        obj.company_name = data.company_name.strip() or "ETSLE"
+        obj.contact_email = data.contact_email.strip().lower()
+        obj.form_recipient_email = ",".join(
+            e.strip().lower()
+            for e in data.form_recipient_email.split(",")
+            if e.strip()
+        ) or obj.contact_email
+        obj.phone_display = data.phone_display.strip()
+        obj.whatsapp_number = _clean_whatsapp_digits(data.whatsapp_number)
+        obj.whatsapp_message = data.whatsapp_message.strip()
+        obj.address = data.address.strip()
+        obj.short_address = data.short_address.strip()
+        obj.gps_coordinates = data.gps_coordinates.strip()
+        obj.opening_hours = data.opening_hours.strip()
+        obj.instagram_handle = data.instagram_handle.strip()
+        obj.instagram_url = data.instagram_url.strip()
+        obj.tiktok_handle = data.tiktok_handle.strip()
+        obj.tiktok_url = data.tiktok_url.strip()
+        obj.save()
+        return obj
+
+    updated = await sync_to_async(_save)()
+    await record_audit(
+        request.auth,
+        "COMPANY_SETTINGS_UPDATED",
+        f"Coordonnées entreprise mises à jour (WhatsApp: {updated.whatsapp_number}, Réception: {updated.form_recipient_email})",
+        "CompanySettings",
+        str(updated.uid),
+    )
+    return updated
+
+
 
 

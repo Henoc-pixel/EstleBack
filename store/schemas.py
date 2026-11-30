@@ -1,12 +1,23 @@
 from datetime import datetime
-from typing import List, Optional
-from pydantic import BaseModel, ConfigDict, Field
+from typing import Annotated, Any, List, Optional
+from pydantic import AliasChoices, BaseModel, BeforeValidator, ConfigDict, Field
+
+
+def _to_uid_str(v: Any) -> str:
+    return str(v)
+
+
+UidField = Annotated[
+    str,
+    BeforeValidator(_to_uid_str),
+    Field(validation_alias=AliasChoices("uid", "id")),
+]
 
 
 class ProductImageSchema(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
-    id: int
+    id: UidField
     image_url: str
     view_type: str
     caption: str
@@ -16,7 +27,7 @@ class ProductImageSchema(BaseModel):
 class ProductVariantSchema(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
-    id: int
+    id: UidField
     size: str
     color_name: str
     color_hex: str
@@ -27,7 +38,7 @@ class ProductVariantSchema(BaseModel):
 class CollectionSchema(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
-    id: int
+    id: UidField
     code: str
     name: str
     slug: str
@@ -36,18 +47,21 @@ class CollectionSchema(BaseModel):
     editorial_quote: str
     hero_image: str
     secondary_image: str
+    theme_preset: str = "LIGHT"
     accent_color: str
     showcase_index: int
     shader_type: str
     is_featured: bool
+    is_active: bool = True
     product_count: int = 0
+    look_count: int = 0
 
 
 class ProductSchema(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
-    id: int
-    collection_id: int
+    id: UidField
+    collection_id: str
     collection_name: str
     collection_slug: str
     category: str
@@ -79,12 +93,13 @@ class ProductSchema(BaseModel):
 
 class CollectionDetailSchema(CollectionSchema):
     products: List[ProductSchema]
+    looks: List["LookOutSchema"] = []
 
 
 class PaymentMethodConfigSchema(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
-    id: int
+    id: UidField
     code: str
     name: str
     description: str
@@ -97,19 +112,22 @@ class PaymentMethodConfigSchema(BaseModel):
 class SiteContentSchema(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
-    id: int
+    id: UidField
     key: str
+    section: str = "GENERAL"
     title: str
     subtitle: str
     body: str
     cta_label: str
+    display_order: int = 0
+    is_active: bool = True
     updated_at: datetime
 
 
 # --- COMMANDES CÔTE D'IVOIRE ---
 class OrderItemCreateSchema(BaseModel):
-    product_id: int
-    variant_id: Optional[int] = None
+    product_id: str
+    variant_id: Optional[str] = None
     size: str = "L"
     color_name: str = "Obsidian Black"
     quantity: int = Field(..., ge=1)
@@ -128,6 +146,7 @@ class OrderCreateSchema(BaseModel):
     longitude: Optional[float] = None
     payment_method: str = "WAVE"
     payment_reference: str = ""
+    promo_code: str = ""
     notes: str = ""
     items: List[OrderItemCreateSchema]
 
@@ -135,9 +154,9 @@ class OrderCreateSchema(BaseModel):
 class OrderItemOutSchema(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
-    id: int
-    product_id: Optional[int] = None
-    variant_id: Optional[int] = None
+    id: UidField
+    product_id: Optional[str] = None
+    variant_id: Optional[str] = None
     product_name: str
     product_slug: str
     image_url: str
@@ -151,7 +170,7 @@ class OrderItemOutSchema(BaseModel):
 class OrderOutSchema(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
-    id: int
+    id: UidField
     order_number: str
     email: str
     full_name: str
@@ -165,8 +184,12 @@ class OrderOutSchema(BaseModel):
     longitude: Optional[float] = None
     payment_method: str
     payment_reference: str
+    payment_gateway_ref: str = ""
+    payment_checkout_url: str = ""
     payment_status: str
     status: str
+    promo_code: str = ""
+    discount_fcfa: int = 0
     subtotal_fcfa: int
     shipping_fee_fcfa: int
     total_fcfa: int
@@ -178,15 +201,15 @@ class OrderOutSchema(BaseModel):
 
 # --- NOTES & AVIS CLIENTS (MODÉRATION ADMIN & DÉLAI 30 JOURS) ---
 class ReviewCreateSchema(BaseModel):
-    order_item_id: int
+    order_item_id: str
     rating: int = Field(..., ge=1, le=5)
     title: str = Field(default="", max_length=140)
     comment: str = Field(..., min_length=5, max_length=1500)
 
 
 class ReviewOutSchema(BaseModel):
-    id: int
-    product_id: int
+    id: UidField
+    product_id: str
     product_name: str
     product_slug: str
     product_image: str
@@ -204,7 +227,7 @@ class ReviewOutSchema(BaseModel):
 
 
 class EligibleReviewItemSchema(BaseModel):
-    order_item_id: int
+    order_item_id: str
     order_number: str
     size: str
     color_name: str
@@ -236,7 +259,7 @@ class AdminImageInputSchema(BaseModel):
 
 
 class AdminVariantInputSchema(BaseModel):
-    id: Optional[int] = None
+    id: Optional[str] = None
     size: str
     color_name: str = "Obsidian Black"
     color_hex: str = "#080808"
@@ -244,7 +267,7 @@ class AdminVariantInputSchema(BaseModel):
 
 
 class AdminProductWriteSchema(BaseModel):
-    collection_id: int
+    collection_id: str
     category: str = "STREETWEAR"
     name: str
     slug: Optional[str] = None
@@ -278,10 +301,12 @@ class AdminCollectionWriteSchema(BaseModel):
     editorial_quote: str = ""
     hero_image: str
     secondary_image: str = ""
+    theme_preset: str = "LIGHT"
     accent_color: str = "#0E2920"
     showcase_index: int = 1
     shader_type: str = "cloth"
     is_featured: bool = True
+    is_active: bool = True
 
 
 class AdminOrderStatusPatchSchema(BaseModel):
@@ -290,10 +315,98 @@ class AdminOrderStatusPatchSchema(BaseModel):
 
 
 class AdminSiteContentPatchSchema(BaseModel):
+    section: str = "GENERAL"
     title: str
     subtitle: str = ""
     body: str
     cta_label: str = ""
+    display_order: int = 0
+    is_active: bool = True
+
+
+class SiteAnnouncementOutSchema(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UidField
+    title: str
+    message: str
+    link_url: str
+    link_label: str
+    display_style: str
+    theme_color: str
+    placement: str
+    display_order: int
+    is_active: bool
+    created_at: datetime
+
+
+class SiteAnnouncementWriteSchema(BaseModel):
+    title: str = Field(default="ANNONCE", max_length=80)
+    message: str = Field(..., min_length=3, max_length=320)
+    link_url: str = ""
+    link_label: str = ""
+    display_style: str = Field(default="MARQUEE", pattern=r"^(MARQUEE|BANNER|POPUP)$")
+    theme_color: str = Field(default="OBSIDIAN", pattern=r"^(OBSIDIAN|PINE|GOLD|CRIMSON)$")
+    placement: str = Field(default="GLOBAL", pattern=r"^(GLOBAL|HOME|SHOP)$")
+    display_order: int = 0
+    is_active: bool = True
+
+
+class FaqItemOutSchema(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UidField
+    question: str
+    answer: str
+    category: str
+    display_order: int
+    is_active: bool
+    created_at: datetime
+
+
+class FaqItemWriteSchema(BaseModel):
+    question: str = Field(..., min_length=4, max_length=260)
+    answer: str = Field(..., min_length=4)
+    category: str = "GÉNÉRAL"
+    display_order: int = 0
+    is_active: bool = True
+
+
+class BrandNewsOutSchema(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UidField
+    category: str
+    title: str
+    excerpt: str
+    body: str
+    image_url: str
+    event_date: str
+    location: str
+    cta_label: str
+    cta_url: str
+    is_featured: bool
+    display_order: int
+    is_active: bool
+    created_at: datetime
+
+
+class BrandNewsWriteSchema(BaseModel):
+    category: str = Field(
+        default="ANNONCE",
+        pattern=r"^(ARRIVAGE|EVENEMENT|BOUTIQUE|ANNONCE|COLLAB)$",
+    )
+    title: str = Field(..., min_length=3, max_length=180)
+    excerpt: str = Field(..., min_length=5, max_length=320)
+    body: str = ""
+    image_url: str = ""
+    event_date: str = ""
+    location: str = ""
+    cta_label: str = ""
+    cta_url: str = ""
+    is_featured: bool = False
+    display_order: int = 0
+    is_active: bool = True
 
 
 class AdminPaymentToggleSchema(BaseModel):
@@ -305,9 +418,9 @@ class AdminPaymentToggleSchema(BaseModel):
 class LookPieceOutSchema(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
-    id: int
+    id: UidField
     role: str
-    product_id: Optional[int] = None
+    product_id: Optional[str] = None
     product_slug: Optional[str] = None
     name: str
     price_fcfa: int
@@ -318,8 +431,11 @@ class LookPieceOutSchema(BaseModel):
 class LookOutSchema(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
-    id: int
+    id: UidField
     index: int
+    collection_id: Optional[str] = None
+    collection_name: Optional[str] = None
+    collection_slug: Optional[str] = None
     code: str
     title: str
     season: str
@@ -332,9 +448,9 @@ class LookOutSchema(BaseModel):
 
 
 class AdminLookPieceWriteSchema(BaseModel):
-    id: Optional[int] = None
+    id: Optional[str] = None
     role: str = "TOP"
-    product_id: Optional[int] = None
+    product_id: Optional[str] = None
     fallback_name: str = ""
     fallback_price_fcfa: int = 0
     fallback_image: str = ""
@@ -342,6 +458,7 @@ class AdminLookPieceWriteSchema(BaseModel):
 
 
 class AdminLookWriteSchema(BaseModel):
+    collection_id: Optional[str] = None
     code: str = "LOOK 01"
     title: str
     season: str = "AW26 • ABIDJAN STUDIO"
@@ -351,4 +468,145 @@ class AdminLookWriteSchema(BaseModel):
     display_order: int = 0
     is_active: bool = True
     pieces: List[AdminLookPieceWriteSchema] = []
+
+
+CollectionDetailSchema.model_rebuild()
+
+
+# --- CODES PROMO, WISHLIST, SUIVI, RETOURS RMA, ALERTES STOCK, NEWSLETTER ---
+class PromoCodeOutSchema(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UidField
+    code: str
+    description: str
+    discount_type: str
+    discount_value: int
+    min_order_fcfa: int
+    max_uses: int
+    uses_count: int
+    expires_at: Optional[datetime] = None
+    is_active: bool
+    created_at: datetime
+
+
+class PromoCodeWriteSchema(BaseModel):
+    code: str = Field(..., min_length=2, max_length=40)
+    description: str = ""
+    discount_type: str = Field(default="PERCENT", pattern=r"^(PERCENT|FIXED|FREE_SHIPPING)$")
+    discount_value: int = Field(default=10, ge=0)
+    min_order_fcfa: int = Field(default=0, ge=0)
+    max_uses: int = Field(default=0, ge=0)
+    expires_at: Optional[datetime] = None
+    is_active: bool = True
+
+
+class PromoValidateInSchema(BaseModel):
+    code: str
+    subtotal_fcfa: int = Field(..., ge=0)
+    shipping_fee_fcfa: int = Field(default=0, ge=0)
+
+
+class PromoValidateOutSchema(BaseModel):
+    valid: bool
+    code: str
+    discount_type: str
+    discount_fcfa: int
+    free_shipping: bool
+    message: str
+
+
+class OrderTrackInSchema(BaseModel):
+    order_number: str = Field(..., min_length=4)
+    contact: str = Field(..., min_length=4)  # email ou téléphone
+
+
+class ReturnRequestCreateSchema(BaseModel):
+    request_type: str = Field(default="EXCHANGE", pattern=r"^(EXCHANGE|REFUND)$")
+    reason: str = Field(..., min_length=3, max_length=200)
+    desired_size: str = ""
+    details: str = ""
+
+
+class ReturnRequestOutSchema(BaseModel):
+    id: UidField
+    order_id: str
+    order_number: str
+    customer_name: str
+    customer_email: str
+    request_type: str
+    reason: str
+    desired_size: str
+    details: str
+    status: str
+    admin_note: str
+    created_at: datetime
+
+
+class AdminReturnPatchSchema(BaseModel):
+    status: str = Field(..., pattern=r"^(PENDING|APPROVED|REJECTED|COMPLETED)$")
+    admin_note: str = ""
+
+
+class StockAlertCreateSchema(BaseModel):
+    product_id: str
+    size: str = ""
+    email: str = Field(..., pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+    phone: str = ""
+
+
+class NewsletterSubscribeSchema(BaseModel):
+    email: str = Field(..., pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+    source: str = "footer"
+
+
+class NewsletterOutSchema(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UidField
+    email: str
+    source: str
+    is_active: bool
+    created_at: datetime
+
+
+class CompanySettingsOutSchema(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UidField
+    company_name: str
+    contact_email: str
+    form_recipient_email: str
+    phone_display: str
+    whatsapp_number: str
+    whatsapp_message: str
+    address: str
+    short_address: str
+    gps_coordinates: str
+    opening_hours: str
+    instagram_handle: str
+    instagram_url: str
+    tiktok_handle: str
+    tiktok_url: str
+    updated_at: datetime
+
+
+class CompanySettingsWriteSchema(BaseModel):
+    company_name: str = Field("ETSLE", min_length=1, max_length=120)
+    contact_email: str = Field(..., min_length=3, max_length=180)
+    form_recipient_email: str = Field(..., min_length=3, max_length=400)
+    phone_display: str = Field(..., min_length=3, max_length=60)
+    whatsapp_number: str = Field(..., min_length=6, max_length=30)
+    whatsapp_message: str = Field(
+        "Bonjour la Conciergerie ETSLE, je souhaite obtenir un renseignement.",
+        max_length=320,
+    )
+    address: str = Field(..., min_length=3, max_length=255)
+    short_address: str = Field(..., min_length=3, max_length=200)
+    gps_coordinates: str = Field("", max_length=80)
+    opening_hours: str = Field("", max_length=160)
+    instagram_handle: str = Field("", max_length=80)
+    instagram_url: str = Field("", max_length=300)
+    tiktok_handle: str = Field("", max_length=80)
+    tiktok_url: str = Field("", max_length=300)
 

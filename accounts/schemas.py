@@ -1,11 +1,28 @@
 from datetime import datetime
-from typing import Any, List, Optional
-from pydantic import BaseModel, ConfigDict, Field
+from typing import Annotated, Any, List, Optional
+from pydantic import AliasChoices, BaseModel, BeforeValidator, ConfigDict, Field
+
+
+def _to_uid_str(v: Any) -> str:
+    return str(v)
+
+
+UidField = Annotated[
+    str,
+    BeforeValidator(_to_uid_str),
+    Field(validation_alias=AliasChoices("uid", "id")),
+]
+
+
+class SendVerificationCodeSchema(BaseModel):
+    email: str = Field(..., pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+    first_name: str = ""
 
 
 class RegisterSchema(BaseModel):
     email: str = Field(..., pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
     password: str = Field(..., min_length=8)
+    verification_code: str = Field(..., min_length=6, max_length=6)
     first_name: str = ""
     last_name: str = ""
     phone_number: str = ""
@@ -17,6 +34,7 @@ class RegisterSchema(BaseModel):
 class LoginSchema(BaseModel):
     email: str = Field(..., pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
     password: str
+    remember_me: bool = False
 
 
 class GoogleAuthSchema(BaseModel):
@@ -55,7 +73,7 @@ class UpdateProfileSchema(BaseModel):
 class RoleOutSchema(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
-    id: int
+    id: UidField
     code: str
     name: str
     description: str
@@ -72,7 +90,7 @@ class RoleWriteSchema(BaseModel):
 
 
 class UserOutSchema(BaseModel):
-    id: int
+    id: UidField
     email: str
     first_name: str
     last_name: str
@@ -81,7 +99,7 @@ class UserOutSchema(BaseModel):
     default_commune: str
     default_address: str
     account_type: str
-    role_id: Optional[int] = None
+    role_id: Optional[str] = None
     role_code: Optional[str] = None
     role_name: Optional[str] = None
     permissions: List[str] = []
@@ -120,7 +138,7 @@ class AddressWriteSchema(BaseModel):
 class AddressOutSchema(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
-    id: int
+    id: UidField
     label: str
     recipient_name: str
     phone: str
@@ -142,7 +160,7 @@ class CollaboratorCreateSchema(BaseModel):
     last_name: str = ""
     phone_number: str = ""
     job_title: str = ""
-    role_id: Optional[int] = None
+    role_id: Optional[str] = None
     extra_permissions: List[str] = []
 
 
@@ -151,14 +169,14 @@ class CollaboratorUpdateSchema(BaseModel):
     last_name: Optional[str] = None
     phone_number: Optional[str] = None
     job_title: Optional[str] = None
-    role_id: Optional[int] = None
+    role_id: Optional[str] = None
     extra_permissions: Optional[List[str]] = None
     is_active: Optional[bool] = None
     new_password: Optional[str] = None
 
 
 class CustomerSummarySchema(BaseModel):
-    id: int
+    id: UidField
     email: str
     first_name: str
     last_name: str
@@ -175,7 +193,7 @@ class CustomerSummarySchema(BaseModel):
 
 
 class AuditLogOutSchema(BaseModel):
-    id: int
+    id: UidField
     actor_email: str
     action: str
     target_type: str
@@ -186,7 +204,7 @@ class AuditLogOutSchema(BaseModel):
 
 
 class NotificationOutSchema(BaseModel):
-    id: int
+    id: UidField
     audience: str
     category: str
     title: str
