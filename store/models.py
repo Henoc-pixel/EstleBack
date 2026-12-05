@@ -709,4 +709,119 @@ class CompanySettings(models.Model):
         return obj
 
 
+class SizeGuideEntry(models.Model):
+    """Entrées dynamiques du Guide des Tailles ETSLE pilotées depuis le Back-Office."""
+
+    uid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
+
+    class CategoryChoices(models.TextChoices):
+        TOPS = "TOPS", "Hauts / Hoodies & Tees 540 GSM"
+        BOTTOMS = "BOTTOMS", "Pantalons / Cargos"
+        OUTERWEAR = "OUTERWEAR", "Manteaux & Vestes Architecturales"
+        FOOTWEAR = "FOOTWEAR", "Footwear (Pointures EU / US / cm)"
+
+    category = models.CharField(
+        max_length=20,
+        choices=CategoryChoices.choices,
+        default=CategoryChoices.TOPS,
+        db_index=True,
+    )
+    size_label = models.CharField(max_length=32, help_text="Ex: S, M, L, XL ou EU 42")
+    chest_cm = models.CharField(max_length=40, blank=True, help_text="Poitrine (cm)")
+    length_cm = models.CharField(max_length=40, blank=True, help_text="Longueur totale (cm)")
+    shoulder_cm = models.CharField(max_length=40, blank=True, help_text="Largeur épaules (cm)")
+    waist_cm = models.CharField(max_length=40, blank=True, help_text="Tour de taille (cm)")
+    hip_cm = models.CharField(max_length=40, blank=True, help_text="Hanches (cm)")
+    inseam_cm = models.CharField(max_length=40, blank=True, help_text="Entrejambe (cm)")
+    eu_size = models.CharField(max_length=20, blank=True, help_text="Pointure EU")
+    us_size = models.CharField(max_length=20, blank=True, help_text="Équivalent US")
+    foot_length_cm = models.CharField(max_length=40, blank=True, help_text="Longueur pied (cm)")
+    fit_advice = models.CharField(
+        max_length=220,
+        blank=True,
+        help_text="Conseil de coupe (ex: Oversize boxy 540 GSM)",
+    )
+    display_order = models.PositiveSmallIntegerField(default=0, db_index=True)
+    is_active = models.BooleanField(default=True, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        verbose_name = "Entrée Guide des Tailles"
+        verbose_name_plural = "Guide des Tailles"
+        ordering = ["category", "display_order", "id"]
+
+    def __str__(self):
+        return f"[{self.category}] {self.size_label}"
+
+
+class DropEvent(models.Model):
+    """Calendrier des Drops à venir, lancements actifs et Archives Sold Out."""
+
+    uid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
+
+    class StatusChoices(models.TextChoices):
+        UPCOMING = "UPCOMING", "À venir (Countdown + Alerte VIP)"
+        LIVE = "LIVE", "Disponible maintenant"
+        SOLD_OUT = "SOLD_OUT", "Archive Sold Out"
+
+    title = models.CharField(max_length=160)
+    slug = models.SlugField(max_length=180, unique=True, db_index=True)
+    code = models.CharField(max_length=60, default="DROP 01", blank=True)
+    subtitle = models.CharField(max_length=240, blank=True)
+    description = models.TextField(blank=True)
+    image_url = models.CharField(max_length=600, blank=True)
+    release_date = models.DateTimeField(null=True, blank=True, db_index=True)
+    status = models.CharField(
+        max_length=20,
+        choices=StatusChoices.choices,
+        default=StatusChoices.UPCOMING,
+        db_index=True,
+    )
+    limited_quantity = models.PositiveIntegerField(
+        default=50,
+        help_text="Nombre de pièces numérotées pour ce drop.",
+    )
+    collection_slug = models.CharField(
+        max_length=120,
+        blank=True,
+        help_text="Slug de la collection liée (ex: streetwear ou gothique).",
+    )
+    is_featured = models.BooleanField(default=False, db_index=True)
+    display_order = models.PositiveSmallIntegerField(default=0, db_index=True)
+    is_active = models.BooleanField(default=True, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        verbose_name = "Drop & Archive"
+        verbose_name_plural = "Drops & Archives"
+        ordering = ["-is_featured", "display_order", "-release_date", "-created_at"]
+
+    def __str__(self):
+        return f"[{self.status}] {self.title}"
+
+
+class DropSubscriber(models.Model):
+    """Inscrits aux alertes VIP d'un Drop à venir."""
+
+    uid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
+    drop = models.ForeignKey(
+        DropEvent,
+        on_delete=models.CASCADE,
+        related_name="subscribers",
+    )
+    email = models.EmailField(max_length=180, db_index=True)
+    phone = models.CharField(max_length=40, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        verbose_name = "Inscrit Alerte Drop VIP"
+        verbose_name_plural = "Inscrits Alertes Drops VIP"
+        unique_together = ("drop", "email")
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"{self.email} -> {self.drop.code}"
+
+
+
 

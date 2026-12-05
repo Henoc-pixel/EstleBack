@@ -13,6 +13,7 @@ from ninja import File, Router, UploadedFile
 from ninja.errors import HttpError
 from core.mailer import (
     fire_and_forget_email,
+    render_drop_alert_email,
     render_newsletter_welcome_email,
     render_order_confirmation_email,
     render_rma_email,
@@ -32,6 +33,8 @@ from .models import (
     BrandNewsPost,
     Collection,
     CompanySettings,
+    DropEvent,
+    DropSubscriber,
     FaqItem,
     NewsletterSubscriber,
     Order,
@@ -45,6 +48,7 @@ from .models import (
     ReturnRequest,
     SiteAnnouncement,
     SiteContent,
+    SizeGuideEntry,
     StockAlert,
     WishlistItem,
     Look,
@@ -67,6 +71,10 @@ from .schemas import (
     CollectionSchema,
     CompanySettingsOutSchema,
     CompanySettingsWriteSchema,
+    DropEventOutSchema,
+    DropEventWriteSchema,
+    DropSubscribeSchema,
+    DropSubscriberOutSchema,
     FaqItemOutSchema,
     FaqItemWriteSchema,
     LookOutSchema,
@@ -89,6 +97,8 @@ from .schemas import (
     SiteAnnouncementOutSchema,
     SiteAnnouncementWriteSchema,
     SiteContentSchema,
+    SizeGuideOutSchema,
+    SizeGuideWriteSchema,
     StockAlertCreateSchema,
 )
 
@@ -237,17 +247,27 @@ async def _serialize_order(order: Order) -> dict:
     }
 
 
-async def _serialize_look(look: Look, index: int) -> dict:
-    pieces_qs = (
-        LookPiece.objects.filter(look_id=look.id)
-        .select_related("product", "product__collection")
-        .prefetch_related("product__images", "product__variants")
-        .order_by("order", "id")
-    )
+async def _serialize_look(
+    look: Look,
+    index: int,
+    rating_map: Optional[Dict[int, Tuple[float, int]]] = None,
+) -> dict:
+    prefetched = getattr(look, "_prefetched_objects_cache", {})
+    if "pieces" in prefetched:
+        pieces = sorted(list(prefetched["pieces"]), key=lambda pc: (pc.order, pc.id))
+    else:
+        pieces_qs = (
+            LookPiece.objects.filter(look_id=look.id)
+            .select_related("product", "product__collection")
+            .prefetch_related("product__images", "product__variants")
+            .order_by("order", "id")
+        )
+        pieces = [p async for p in pieces_qs]
+
     pieces_data = []
-    async for p in pieces_qs:
+    for p in pieces:
         prod = p.product
-        prod_data = await _serialize_product(prod) if prod else None
+        prod_data = await _serialize_product(prod, rating_map=rating_map) if prod else None
         display_name = prod.name if prod else (p.fallback_name or "Pièce ETSLE")
         display_price = prod.price_fcfa if prod else p.fallback_price_fcfa
         display_img = prod_data["primary_image"] if prod_data else (p.fallback_image or "")
@@ -267,7 +287,11 @@ async def _serialize_look(look: Look, index: int) -> dict:
     col_name = None
     col_slug = None
     if look.collection_id:
-        col_obj = await Collection.objects.filter(id=look.collection_id).only("uid", "name", "slug").afirst()
+        fields_cache = getattr(look._state, "fields_cache", {})
+        if "collection" in fields_cache:
+            col_obj = fields_cache["collection"]
+        else:
+            col_obj = await Collection.objects.filter(id=look.collection_id).only("uid", "name", "slug").afirst()
         if col_obj:
             col_uid = str(col_obj.uid)
             col_name = col_obj.name
@@ -289,6 +313,20 @@ async def _serialize_look(look: Look, index: int) -> dict:
         "is_active": look.is_active,
         "pieces": pieces_data,
     }
+
+
+async def _serialize_looks_batch(looks: List[Look]) -> List[dict]:
+    prod_ids: List[int] = []
+    for lk in looks:
+        prefetched = getattr(lk, "_prefetched_objects_cache", {})
+        for piece in prefetched.get("pieces", []):
+            if piece.product_id:
+                prod_ids.append(piece.product_id)
+    rating_map = await _get_rating_stats_map(list(set(prod_ids)))
+    result: List[dict] = []
+    for idx, lk in enumerate(looks):
+        result.append(await _serialize_look(lk, idx, rating_map=rating_map))
+    return result
 
 
 
@@ -354,15 +392,29 @@ async def list_products(
 @router.get("/products/{slug}", response=ProductSchema)
 async def get_product(request, slug: str):
     try:
-        p = await Product.objects.select_related("collection").aget(slug=slug, is_active=True)
+        p = await (
+            Product.objects.select_related("collection")
+            .prefetch_related("images", "variants")
+            .aget(slug=slug, is_active=True)
+        )
     except Product.DoesNotExist:
         raise HttpError(404, "Pièce ETSLE introuvable.")
     return await _serialize_product(p)
 
 
 async def _serialize_collection(c: Collection) -> dict:
-    product_count = await Product.objects.filter(collection_id=c.id, is_active=True).acount()
-    look_count = await Look.objects.filter(collection_id=c.id, is_active=True).acount()
+    annotated_prod = getattr(c, "annotated_product_count", None)
+    annotated_look = getattr(c, "annotated_look_count", None)
+    product_count = (
+        int(annotated_prod)
+        if annotated_prod is not None
+        else await Product.objects.filter(collection_id=c.id, is_active=True).acount()
+    )
+    look_count = (
+        int(annotated_look)
+        if annotated_look is not None
+        else await Look.objects.filter(collection_id=c.id, is_active=True).acount()
+    )
     return {
         "id": str(c.uid),
         "code": c.code,
@@ -386,8 +438,16 @@ async def _serialize_collection(c: Collection) -> dict:
 
 @router.get("/collections", response=List[CollectionSchema])
 async def list_collections(request):
+    qs = (
+        Collection.objects.filter(is_active=True)
+        .annotate(
+            annotated_product_count=Count("products", filter=Q(products__is_active=True), distinct=True),
+            annotated_look_count=Count("looks", filter=Q(looks__is_active=True), distinct=True),
+        )
+        .order_by("showcase_index", "id")
+    )
     out = []
-    async for c in Collection.objects.filter(is_active=True).order_by("showcase_index", "id"):
+    async for c in qs:
         out.append(await _serialize_collection(c))
     return out
 
@@ -399,14 +459,27 @@ async def get_collection_detail(request, slug: str):
     except Collection.DoesNotExist:
         raise HttpError(404, "Collection introuvable.")
 
-    products = []
-    async for p in Product.objects.filter(collection_id=c.id, is_active=True).select_related("collection").prefetch_related("images", "variants"):
-        products.append(await _serialize_product(p))
+    raw_products = [
+        p
+        async for p in Product.objects.filter(collection_id=c.id, is_active=True)
+        .select_related("collection")
+        .prefetch_related("images", "variants")
+    ]
+    prod_rating_map = await _get_rating_stats_map([p.id for p in raw_products])
+    products = [await _serialize_product(p, rating_map=prod_rating_map) for p in raw_products]
 
-    looks = []
-    look_qs = [l async for l in Look.objects.filter(collection_id=c.id, is_active=True).order_by("display_order", "id")]
-    for idx, lk in enumerate(look_qs):
-        looks.append(await _serialize_look(lk, idx))
+    look_qs = [
+        l
+        async for l in Look.objects.filter(collection_id=c.id, is_active=True)
+        .select_related("collection")
+        .prefetch_related(
+            "pieces__product__collection",
+            "pieces__product__images",
+            "pieces__product__variants",
+        )
+        .order_by("display_order", "id")
+    ]
+    looks = await _serialize_looks_batch(look_qs)
 
     base = await _serialize_collection(c)
     base["product_count"] = len(products)
@@ -439,6 +512,15 @@ async def list_public_brand_news(request):
             "-is_featured", "display_order", "-created_at"
         )
     ]
+
+
+@router.get("/brand-news/{news_id}", response=BrandNewsOutSchema)
+async def get_public_brand_news_detail(request, news_id: str):
+    news_uid = parse_uuid(news_id, "Article du Journal introuvable.")
+    post = await BrandNewsPost.objects.filter(uid=news_uid, is_active=True).afirst()
+    if not post:
+        raise HttpError(404, "Article du Journal introuvable.")
+    return post
 
 
 @router.get("/payment-methods", response=List[PaymentMethodConfigSchema])
@@ -1233,6 +1315,7 @@ async def admin_delete_faq(request, faq_id: str):
 
 @router.get("/v-ctrl-x9k/brand-news", response=List[BrandNewsOutSchema], auth=AsyncAdminAuthBearer())
 async def admin_list_brand_news(request):
+    require_permission(request.auth, "cms.manage")
     return [
         n
         async for n in BrandNewsPost.objects.all().order_by(
@@ -1301,6 +1384,7 @@ async def admin_delete_brand_news(request, news_id: str):
 
 @router.patch("/v-ctrl-x9k/payment-methods/{code}", response=PaymentMethodConfigSchema, auth=AsyncAdminAuthBearer())
 async def admin_toggle_payment_method(request, code: str, data: AdminPaymentToggleSchema):
+    require_permission(request.auth, "settings.manage")
     try:
         pm = await PaymentMethodConfig.objects.aget(code=code.upper())
     except PaymentMethodConfig.DoesNotExist:
@@ -1321,25 +1405,34 @@ async def admin_toggle_payment_method(request, code: str, data: AdminPaymentTogg
 
 @router.get("/looks", response=List[LookOutSchema])
 async def list_looks(request, collection_slug: Optional[str] = None):
-    qs = Look.objects.filter(is_active=True)
+    qs = Look.objects.filter(is_active=True).select_related("collection").prefetch_related(
+        "pieces__product__collection",
+        "pieces__product__images",
+        "pieces__product__variants",
+    )
     if collection_slug:
         qs = qs.filter(collection__slug=collection_slug)
     else:
         qs = qs.filter(Q(collection__isnull=True) | Q(collection__slug__in=["streetwear", "gothique"]))
     looks = [l async for l in qs.order_by("display_order", "id")]
-    result = []
-    for idx, look in enumerate(looks):
-        result.append(await _serialize_look(look, idx))
-    return result
+    return await _serialize_looks_batch(looks)
 
 
 @router.get("/v-ctrl-x9k/looks", response=List[LookOutSchema], auth=AsyncAdminAuthBearer())
 async def list_admin_looks(request):
-    looks = [l async for l in Look.objects.all().order_by("display_order", "id")]
-    result = []
-    for idx, look in enumerate(looks):
-        result.append(await _serialize_look(look, idx))
-    return result
+    require_permission(request.auth, "looks.manage")
+    looks = [
+        l
+        async for l in Look.objects.all()
+        .select_related("collection")
+        .prefetch_related(
+            "pieces__product__collection",
+            "pieces__product__images",
+            "pieces__product__variants",
+        )
+        .order_by("display_order", "id")
+    ]
+    return await _serialize_looks_batch(looks)
 
 
 @router.post("/v-ctrl-x9k/looks", response={201: LookOutSchema}, auth=AsyncAdminAuthBearer())
@@ -2182,6 +2275,315 @@ async def admin_update_company_settings(request, data: CompanySettingsWriteSchem
         str(updated.uid),
     )
     return updated
+
+
+# ============================================================================
+# 9. GUIDE DES TAILLES DYNAMIQUE (SIZE GUIDE)
+# ============================================================================
+
+@router.get("/size-guide", response=List[SizeGuideOutSchema])
+async def list_public_size_guide(request):
+    return [
+        s
+        async for s in SizeGuideEntry.objects.filter(is_active=True).order_by(
+            "category", "display_order", "id"
+        )
+    ]
+
+
+@router.get(
+    "/v-ctrl-x9k/size-guide",
+    response=List[SizeGuideOutSchema],
+    auth=AsyncAdminAuthBearer(),
+)
+async def admin_list_size_guide(request):
+    require_permission(request.auth, "size_guide.manage")
+    return [
+        s
+        async for s in SizeGuideEntry.objects.all().order_by(
+            "category", "display_order", "id"
+        )
+    ]
+
+
+@router.post(
+    "/v-ctrl-x9k/size-guide",
+    response={201: SizeGuideOutSchema},
+    auth=AsyncAdminAuthBearer(),
+)
+async def admin_create_size_guide(request, data: SizeGuideWriteSchema):
+    require_permission(request.auth, "size_guide.manage")
+    entry = await SizeGuideEntry.objects.acreate(
+        category=data.category,
+        size_label=data.size_label.strip(),
+        chest_cm=data.chest_cm.strip(),
+        length_cm=data.length_cm.strip(),
+        shoulder_cm=data.shoulder_cm.strip(),
+        waist_cm=data.waist_cm.strip(),
+        hip_cm=data.hip_cm.strip(),
+        inseam_cm=data.inseam_cm.strip(),
+        eu_size=data.eu_size.strip(),
+        us_size=data.us_size.strip(),
+        foot_length_cm=data.foot_length_cm.strip(),
+        fit_advice=data.fit_advice.strip(),
+        display_order=data.display_order,
+        is_active=data.is_active,
+    )
+    await record_audit(
+        request.auth,
+        "SIZE_GUIDE_CREATED",
+        f"Entrée guide des tailles ajoutée : {entry.category} {entry.size_label}",
+        "SizeGuideEntry",
+        str(entry.uid),
+    )
+    return 201, entry
+
+
+@router.put(
+    "/v-ctrl-x9k/size-guide/{entry_id}",
+    response=SizeGuideOutSchema,
+    auth=AsyncAdminAuthBearer(),
+)
+async def admin_update_size_guide(request, entry_id: str, data: SizeGuideWriteSchema):
+    require_permission(request.auth, "size_guide.manage")
+    entry_uid = parse_uuid(entry_id, "Entrée guide des tailles introuvable.")
+    entry = await SizeGuideEntry.objects.filter(uid=entry_uid).afirst()
+    if not entry:
+        raise HttpError(404, "Entrée guide des tailles introuvable.")
+    entry.category = data.category
+    entry.size_label = data.size_label.strip()
+    entry.chest_cm = data.chest_cm.strip()
+    entry.length_cm = data.length_cm.strip()
+    entry.shoulder_cm = data.shoulder_cm.strip()
+    entry.waist_cm = data.waist_cm.strip()
+    entry.hip_cm = data.hip_cm.strip()
+    entry.inseam_cm = data.inseam_cm.strip()
+    entry.eu_size = data.eu_size.strip()
+    entry.us_size = data.us_size.strip()
+    entry.foot_length_cm = data.foot_length_cm.strip()
+    entry.fit_advice = data.fit_advice.strip()
+    entry.display_order = data.display_order
+    entry.is_active = data.is_active
+    await entry.asave()
+    await record_audit(
+        request.auth,
+        "SIZE_GUIDE_UPDATED",
+        f"Entrée guide des tailles modifiée : {entry.category} {entry.size_label}",
+        "SizeGuideEntry",
+        str(entry.uid),
+    )
+    return entry
+
+
+@router.delete("/v-ctrl-x9k/size-guide/{entry_id}", auth=AsyncAdminAuthBearer())
+async def admin_delete_size_guide(request, entry_id: str):
+    require_permission(request.auth, "size_guide.manage")
+    entry_uid = parse_uuid(entry_id, "Entrée guide des tailles introuvable.")
+    deleted, _ = await SizeGuideEntry.objects.filter(uid=entry_uid).adelete()
+    if not deleted:
+        raise HttpError(404, "Entrée guide des tailles introuvable.")
+    await record_audit(
+        request.auth,
+        "SIZE_GUIDE_DELETED",
+        f"Entrée guide des tailles supprimée ({entry_uid})",
+        "SizeGuideEntry",
+        str(entry_uid),
+    )
+    return {"deleted": True, "id": str(entry_uid)}
+
+
+# ============================================================================
+# 10. CALENDRIER DES DROPS & ARCHIVES SOLD OUT
+# ============================================================================
+
+async def _serialize_drop_with_count(d: DropEvent) -> dict:
+    sub_count = getattr(d, "sub_count", None)
+    if sub_count is None:
+        sub_count = await DropSubscriber.objects.filter(drop_id=d.id).acount()
+    return {
+        "id": str(d.uid),
+        "title": d.title,
+        "slug": d.slug,
+        "code": d.code,
+        "subtitle": d.subtitle,
+        "description": d.description,
+        "image_url": d.image_url,
+        "release_date": d.release_date,
+        "status": d.status,
+        "limited_quantity": d.limited_quantity,
+        "collection_slug": d.collection_slug,
+        "is_featured": d.is_featured,
+        "display_order": d.display_order,
+        "is_active": d.is_active,
+        "subscriber_count": sub_count,
+        "created_at": d.created_at,
+    }
+
+
+@router.get("/drops", response=List[DropEventOutSchema])
+async def list_public_drops(request):
+    qs = (
+        DropEvent.objects.filter(is_active=True)
+        .annotate(sub_count=Count("subscribers"))
+        .order_by("-is_featured", "display_order", "-release_date", "-created_at")
+    )
+    return [await _serialize_drop_with_count(d) async for d in qs]
+
+
+@router.post("/drops/{drop_id}/subscribe", response={201: dict})
+async def subscribe_to_drop(request, drop_id: str, data: DropSubscribeSchema):
+    drop_uid = parse_uuid(drop_id, "Drop introuvable.")
+    drop = await DropEvent.objects.filter(uid=drop_uid, is_active=True).afirst()
+    if not drop:
+        raise HttpError(404, "Drop introuvable.")
+    email = data.email.strip().lower()
+    sub, created = await DropSubscriber.objects.aget_or_create(
+        drop_id=drop.id,
+        email=email,
+        defaults={"phone": data.phone.strip()},
+    )
+    if not created and data.phone.strip() and not sub.phone:
+        sub.phone = data.phone.strip()
+        await sub.asave(update_fields=["phone"])
+
+    site_url = os.getenv("FRONTEND_URL", "http://localhost:3000").rstrip("/")
+    subj, html_body = render_drop_alert_email(drop.title, drop.code, site_url)
+    fire_and_forget_email(to=email, subject=subj, html_body=html_body)
+
+    total = await DropSubscriber.objects.filter(drop_id=drop.id).acount()
+    return 201, {
+        "ok": True,
+        "already_subscribed": not created,
+        "subscriber_count": total,
+        "message": f"Alerte VIP enregistrée pour {drop.code} — confirmation envoyée par e-mail.",
+    }
+
+
+@router.get(
+    "/v-ctrl-x9k/drops",
+    response=List[DropEventOutSchema],
+    auth=AsyncAdminAuthBearer(),
+)
+async def admin_list_drops(request):
+    require_permission(request.auth, "drops.manage")
+    qs = (
+        DropEvent.objects.all()
+        .annotate(sub_count=Count("subscribers"))
+        .order_by("-is_featured", "display_order", "-release_date", "-created_at")
+    )
+    return [await _serialize_drop_with_count(d) async for d in qs]
+
+
+@router.post(
+    "/v-ctrl-x9k/drops",
+    response={201: DropEventOutSchema},
+    auth=AsyncAdminAuthBearer(),
+)
+async def admin_create_drop(request, data: DropEventWriteSchema):
+    require_permission(request.auth, "drops.manage")
+    base_slug = slugify(data.slug.strip() or data.title.strip()) or f"drop-{uuid.uuid4().hex[:6]}"
+    unique_slug = base_slug
+    idx = 2
+    while await DropEvent.objects.filter(slug=unique_slug).aexists():
+        unique_slug = f"{base_slug}-{idx}"
+        idx += 1
+
+    d = await DropEvent.objects.acreate(
+        title=data.title.strip(),
+        slug=unique_slug,
+        code=data.code.strip() or "DROP",
+        subtitle=data.subtitle.strip(),
+        description=data.description.strip(),
+        image_url=data.image_url.strip(),
+        release_date=data.release_date,
+        status=data.status,
+        limited_quantity=data.limited_quantity,
+        collection_slug=data.collection_slug.strip(),
+        is_featured=data.is_featured,
+        display_order=data.display_order,
+        is_active=data.is_active,
+    )
+    await record_audit(
+        request.auth,
+        "DROP_CREATED",
+        f"Drop créé : {d.code} — {d.title}",
+        "DropEvent",
+        str(d.uid),
+    )
+    return 201, await _serialize_drop_with_count(d)
+
+
+@router.put(
+    "/v-ctrl-x9k/drops/{drop_id}",
+    response=DropEventOutSchema,
+    auth=AsyncAdminAuthBearer(),
+)
+async def admin_update_drop(request, drop_id: str, data: DropEventWriteSchema):
+    require_permission(request.auth, "drops.manage")
+    drop_uid = parse_uuid(drop_id, "Drop introuvable.")
+    d = await DropEvent.objects.filter(uid=drop_uid).afirst()
+    if not d:
+        raise HttpError(404, "Drop introuvable.")
+    d.title = data.title.strip()
+    if data.slug.strip():
+        candidate = slugify(data.slug.strip())
+        if candidate and not await DropEvent.objects.filter(slug=candidate).exclude(id=d.id).aexists():
+            d.slug = candidate
+    d.code = data.code.strip() or d.code
+    d.subtitle = data.subtitle.strip()
+    d.description = data.description.strip()
+    d.image_url = data.image_url.strip()
+    d.release_date = data.release_date
+    d.status = data.status
+    d.limited_quantity = data.limited_quantity
+    d.collection_slug = data.collection_slug.strip()
+    d.is_featured = data.is_featured
+    d.display_order = data.display_order
+    d.is_active = data.is_active
+    await d.asave()
+    await record_audit(
+        request.auth,
+        "DROP_UPDATED",
+        f"Drop modifié : {d.code} — {d.title} ({d.status})",
+        "DropEvent",
+        str(d.uid),
+    )
+    return await _serialize_drop_with_count(d)
+
+
+@router.delete("/v-ctrl-x9k/drops/{drop_id}", auth=AsyncAdminAuthBearer())
+async def admin_delete_drop(request, drop_id: str):
+    require_permission(request.auth, "drops.manage")
+    drop_uid = parse_uuid(drop_id, "Drop introuvable.")
+    deleted, _ = await DropEvent.objects.filter(uid=drop_uid).adelete()
+    if not deleted:
+        raise HttpError(404, "Drop introuvable.")
+    await record_audit(
+        request.auth,
+        "DROP_DELETED",
+        f"Drop supprimé ({drop_uid})",
+        "DropEvent",
+        str(drop_uid),
+    )
+    return {"deleted": True, "id": str(drop_uid)}
+
+
+@router.get(
+    "/v-ctrl-x9k/drops/{drop_id}/subscribers",
+    response=List[DropSubscriberOutSchema],
+    auth=AsyncAdminAuthBearer(),
+)
+async def admin_list_drop_subscribers(request, drop_id: str):
+    require_permission(request.auth, "drops.manage")
+    drop_uid = parse_uuid(drop_id, "Drop introuvable.")
+    d = await DropEvent.objects.filter(uid=drop_uid).afirst()
+    if not d:
+        raise HttpError(404, "Drop introuvable.")
+    return [
+        s
+        async for s in DropSubscriber.objects.filter(drop_id=d.id).order_by("-created_at")
+    ]
+
 
 
 

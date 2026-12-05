@@ -610,3 +610,93 @@ class CompanySettingsWriteSchema(BaseModel):
     tiktok_handle: str = Field("", max_length=80)
     tiktok_url: str = Field("", max_length=300)
 
+
+class SizeGuideOutSchema(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UidField
+    category: str
+    size_label: str
+    chest_cm: str
+    length_cm: str
+    shoulder_cm: str
+    waist_cm: str
+    hip_cm: str
+    inseam_cm: str
+    eu_size: str
+    us_size: str
+    foot_length_cm: str
+    fit_advice: str
+    display_order: int
+    is_active: bool
+    created_at: datetime
+
+
+class SizeGuideWriteSchema(BaseModel):
+    category: str = Field(..., pattern=r"^(TOPS|BOTTOMS|OUTERWEAR|FOOTWEAR)$")
+    size_label: str = Field(..., min_length=1, max_length=32)
+    chest_cm: str = Field("", max_length=40)
+    length_cm: str = Field("", max_length=40)
+    shoulder_cm: str = Field("", max_length=40)
+    waist_cm: str = Field("", max_length=40)
+    hip_cm: str = Field("", max_length=40)
+    inseam_cm: str = Field("", max_length=40)
+    eu_size: str = Field("", max_length=20)
+    us_size: str = Field("", max_length=20)
+    foot_length_cm: str = Field("", max_length=40)
+    fit_advice: str = Field("", max_length=220)
+    display_order: int = 0
+    is_active: bool = True
+
+
+class DropEventOutSchema(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UidField
+    title: str
+    slug: str
+    code: str
+    subtitle: str
+    description: str
+    image_url: str
+    release_date: Optional[datetime] = None
+    status: str
+    limited_quantity: int
+    collection_slug: str
+    is_featured: bool
+    display_order: int
+    is_active: bool
+    subscriber_count: int = 0
+    created_at: datetime
+
+
+class DropEventWriteSchema(BaseModel):
+    title: str = Field(..., min_length=2, max_length=160)
+    slug: str = ""
+    code: str = Field("DROP 01", max_length=60)
+    subtitle: str = Field("", max_length=240)
+    description: str = ""
+    image_url: str = Field("", max_length=600)
+    release_date: Optional[datetime] = None
+    status: str = Field("UPCOMING", pattern=r"^(UPCOMING|LIVE|SOLD_OUT)$")
+    limited_quantity: int = Field(50, ge=0)
+    collection_slug: str = Field("", max_length=120)
+    is_featured: bool = False
+    display_order: int = 0
+    is_active: bool = True
+
+
+class DropSubscribeSchema(BaseModel):
+    email: str = Field(..., pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+    phone: str = Field("", max_length=40)
+
+
+class DropSubscriberOutSchema(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UidField
+    email: str
+    phone: str
+    created_at: datetime
+
+

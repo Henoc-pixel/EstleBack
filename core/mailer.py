@@ -368,3 +368,26 @@ def render_stock_alert_email(product_name: str, size: str = "") -> tuple[str, st
             body_html=body,
         ),
     )
+
+
+def render_drop_alert_email(drop_title: str, drop_code: str, site_url: str = "http://localhost:3000") -> tuple[str, str]:
+    body = f"""
+      <p style="margin:0 0 16px;">Votre inscription prioritaire pour le lancement <strong>{_esc(drop_code)} — {_esc(drop_title)}</strong> est bien confirmée.</p>
+      <p style="margin:0 0 16px;">
+        Vous recevrez l&apos;accès anticipé avant l&apos;ouverture publique des pièces numérotées ETSLE Abidjan.
+      </p>
+      <p style="text-align:center;margin:22px 0 4px;">
+        <a href="{_esc(site_url)}/drops" style="display:inline-block;background:#0E2920;color:#F2F0EB;border:1px solid #9A8253;padding:12px 24px;text-decoration:none;font-size:11px;letter-spacing:0.2em;text-transform:uppercase;font-weight:700;">
+          VOIR LE CALENDRIER DES DROPS
+        </a>
+      </p>
+    """
+    return (
+        f"ETSLE — Alerte VIP activée : {drop_code}",
+        build_estle_email_html(
+            preheader=f"Accès VIP prioritaire confirmé pour {drop_title}",
+            badge=f"ACCÈS PRIORITAIRE • {drop_code}",
+            headline=f"Alerte Drop VIP confirmée : {drop_title}",
+            body_html=body,
+        ),
+    )

@@ -8,6 +8,7 @@ ALL_PERMISSIONS = [
     {"code": "products.manage", "label": "Gérer les produits, prix & stocks", "group": "Catalogue"},
     {"code": "collections.manage", "label": "Gérer les collections & vitrines", "group": "Catalogue"},
     {"code": "looks.manage", "label": "Gérer les Looks & Silhouettes 360°", "group": "Catalogue"},
+    {"code": "drops.manage", "label": "Gérer les Drops, lancements & alertes VIP", "group": "Catalogue"},
     {"code": "orders.view", "label": "Consulter les commandes", "group": "Commandes"},
     {"code": "orders.manage", "label": "Modifier le statut & expédier les commandes", "group": "Commandes"},
     {"code": "customers.view", "label": "Consulter la liste & fiches clients", "group": "Clients"},
@@ -17,6 +18,7 @@ ALL_PERMISSIONS = [
     {"code": "roles.manage", "label": "Créer & modifier les rôles et permissions", "group": "Équipe & Accès"},
     {"code": "settings.manage", "label": "Gérer les paiements & configuration générale", "group": "Configuration"},
     {"code": "cms.manage", "label": "Gérer le CMS (Textes, Annonces, Ruban & FAQ)", "group": "Configuration"},
+    {"code": "size_guide.manage", "label": "Gérer le Guide des Tailles & mensurations", "group": "Configuration"},
     {"code": "audit.view", "label": "Consulter le journal d'audit", "group": "Sécurité"},
 ]
 
