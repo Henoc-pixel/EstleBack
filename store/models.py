@@ -27,6 +27,12 @@ class Collection(models.Model):
     accent_color = models.CharField(max_length=20, default="#0E2920")
     showcase_index = models.PositiveSmallIntegerField(default=1, db_index=True)
     shader_type = models.CharField(max_length=40, default="cloth")
+    hero_model_url = models.CharField(
+        max_length=500,
+        default="/models/estle-samurai.glb",
+        blank=True,
+    )
+    show_in_hero = models.BooleanField(default=True, db_index=True)
     is_featured = models.BooleanField(default=True)
     is_active = models.BooleanField(default=True, db_index=True)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -798,6 +804,33 @@ class DropEvent(models.Model):
 
     def __str__(self):
         return f"[{self.status}] {self.title}"
+
+
+class HeroFigurine(models.Model):
+    """Socle / Figurine 3D du Hero Immersif représentant un univers ou une page clé."""
+
+    uid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
+    key = models.SlugField(max_length=80, unique=True, db_index=True)
+    badge = models.CharField(max_length=80)
+    title = models.CharField(max_length=150)
+    subtitle = models.CharField(max_length=255, blank=True)
+    description = models.TextField(blank=True)
+    target_url = models.CharField(max_length=300, default="/shop")
+    cta_label = models.CharField(max_length=80, default="Explorer l'univers")
+    model_url = models.CharField(max_length=500, default="/models/estle-samurai.glb")
+    accent_color = models.CharField(max_length=20, default="#9A8253")
+    display_order = models.PositiveSmallIntegerField(default=10, db_index=True)
+    is_active = models.BooleanField(default=True, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "Figurine 3D Hero"
+        verbose_name_plural = "Figurines 3D Hero"
+        ordering = ["display_order", "id"]
+
+    def __str__(self):
+        return f"[{self.display_order}] {self.badge} — {self.title}"
 
 
 class DropSubscriber(models.Model):

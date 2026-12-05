@@ -36,6 +36,7 @@ from .models import (
     DropEvent,
     DropSubscriber,
     FaqItem,
+    HeroFigurine,
     NewsletterSubscriber,
     Order,
     OrderItem,
@@ -77,6 +78,9 @@ from .schemas import (
     DropSubscriberOutSchema,
     FaqItemOutSchema,
     FaqItemWriteSchema,
+    HeroFigurineOutSchema,
+    HeroFigurinePublicSchema,
+    HeroFigurineWriteSchema,
     LookOutSchema,
     NewsletterOutSchema,
     NewsletterSubscribeSchema,
@@ -429,6 +433,8 @@ async def _serialize_collection(c: Collection) -> dict:
         "accent_color": c.accent_color,
         "showcase_index": c.showcase_index,
         "shader_type": c.shader_type,
+        "hero_model_url": c.hero_model_url or "/models/estle-samurai.glb",
+        "show_in_hero": bool(c.show_in_hero),
         "is_featured": c.is_featured,
         "is_active": c.is_active,
         "product_count": product_count,
@@ -1022,6 +1028,8 @@ async def admin_create_collection(request, data: AdminCollectionWriteSchema):
         accent_color=data.accent_color,
         showcase_index=data.showcase_index,
         shader_type=data.shader_type,
+        hero_model_url=(data.hero_model_url or "/models/estle-samurai.glb").strip(),
+        show_in_hero=data.show_in_hero,
         is_featured=data.is_featured,
         is_active=data.is_active,
     )
@@ -1065,6 +1073,8 @@ async def admin_update_collection(request, collection_id: str, data: AdminCollec
     c.accent_color = data.accent_color
     c.showcase_index = data.showcase_index
     c.shader_type = data.shader_type
+    c.hero_model_url = (data.hero_model_url or "/models/estle-samurai.glb").strip()
+    c.show_in_hero = data.show_in_hero
     c.is_featured = data.is_featured
     c.is_active = True if is_protected else data.is_active
     await c.asave()
@@ -2162,6 +2172,33 @@ async def admin_upload_image(request, file: UploadedFile = File(...)):
     return {"url": f"{public_base}/media/uploads/{filename}", "filename": filename}
 
 
+@router.post("/v-ctrl-x9k/upload-model", auth=AsyncAdminAuthBearer())
+async def admin_upload_model(request, file: UploadedFile = File(...)):
+    if not request.auth or not (
+        request.auth.has_estle_perm("cms.manage")
+        or request.auth.has_estle_perm("collections.manage")
+    ):
+        raise HttpError(403, "Permission requise pour importer un modèle 3D.")
+
+    ext = Path(file.name or "model.glb").suffix.lower()
+    if ext != ".glb":
+        raise HttpError(400, "Format 3D non supporté (.glb binaire uniquement).")
+
+    content = file.read()
+    if len(content) > 25 * 1024 * 1024:
+        raise HttpError(400, "Modèle 3D trop lourd (25 Mo maximum).")
+    if len(content) < 12 or content[:4] != b"glTF":
+        raise HttpError(400, "Le fichier envoyé n'est pas un fichier .glb valide.")
+
+    upload_dir = Path(settings.MEDIA_ROOT) / "models"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    filename = f"estle-3d-{uuid.uuid4().hex[:12]}.glb"
+    dest = upload_dir / filename
+    dest.write_bytes(content)
+    public_base = os.getenv("BACKEND_PUBLIC_URL", "http://127.0.0.1:8000").rstrip("/")
+    return {"url": f"{public_base}/media/models/{filename}", "filename": filename}
+
+
 # --- WEBHOOKS PAIEMENTS RÉELS WAVE CI & CINETPAY ---
 @router.post("/payments/webhook/wave")
 async def wave_payment_webhook(request):
@@ -2583,6 +2620,177 @@ async def admin_list_drop_subscribers(request, drop_id: str):
         s
         async for s in DropSubscriber.objects.filter(drop_id=d.id).order_by("-created_at")
     ]
+
+
+# ============================================================================
+# 11. GALERIE 3D IMMERSIVE DU HERO (COLLECTIONS + UNIVERS DYNAMIQUES)
+# ============================================================================
+
+
+def _collection_to_hero_figurine(c: Collection, order_idx: int, is_starting: bool) -> dict:
+    return {
+        "id": f"col-{c.uid}",
+        "key": c.slug,
+        "source_type": "COLLECTION",
+        "source_slug": c.slug,
+        "badge": c.code or c.name.upper(),
+        "title": c.name,
+        "subtitle": c.subtitle or c.editorial_quote or f"Collection {c.name}",
+        "description": c.description or f"Découvrez les silhouettes et pièces exclusives de l'univers {c.name}.",
+        "target_url": f"/collections/{c.slug}",
+        "cta_label": "Entrer dans la collection" if is_starting else "Découvrir la collection",
+        "model_url": (c.hero_model_url or "").strip() or "/models/estle-samurai.glb",
+        "accent_color": c.accent_color or "#9A8253",
+        "display_order": order_idx,
+        "is_active": bool(c.is_active),
+        "is_starting_universe": is_starting,
+    }
+
+
+@router.get("/hero-figurines", response=List[HeroFigurinePublicSchema])
+async def list_public_hero_figurines(request):
+    collections = [
+        c
+        async for c in Collection.objects.filter(is_active=True, show_in_hero=True).order_by("showcase_index", "id")
+    ]
+    starting_slug_order = ["streetwear", "gothique"]
+    by_slug = {c.slug.lower(): c for c in collections}
+
+    out: List[dict] = []
+    # 1. Collections de départ (Streetwear, Gothique)
+    for idx, slug in enumerate(starting_slug_order, start=1):
+        col = by_slug.get(slug)
+        if col:
+            out.append(_collection_to_hero_figurine(col, idx, is_starting=True))
+
+    # 2. Univers de départ & figurines personnalisées
+    universes = [
+        f
+        async for f in HeroFigurine.objects.filter(is_active=True).order_by("display_order", "id")
+    ]
+    for f in universes:
+        out.append({
+            "id": str(f.uid),
+            "key": f.key,
+            "source_type": "UNIVERSE",
+            "source_slug": None,
+            "badge": f.badge,
+            "title": f.title,
+            "subtitle": f.subtitle,
+            "description": f.description,
+            "target_url": f.target_url,
+            "cta_label": f.cta_label,
+            "model_url": (f.model_url or "").strip() or "/models/estle-samurai.glb",
+            "accent_color": f.accent_color or "#9A8253",
+            "display_order": f.display_order,
+            "is_active": f.is_active,
+            "is_starting_universe": f.key in {"footwear", "accessories", "try-the-look", "drops", "lookbook"},
+        })
+
+    # 3. Nouvelles collections ajoutées après coup -> exposées automatiquement
+    added_idx = 100
+    for col in collections:
+        if col.slug.lower() not in {"streetwear", "gothique"}:
+            added_idx += 1
+            out.append(_collection_to_hero_figurine(col, added_idx, is_starting=False))
+
+    return out
+
+
+@router.get(
+    "/v-ctrl-x9k/hero-figurines",
+    response=List[HeroFigurineOutSchema],
+    auth=AsyncAdminAuthBearer(),
+)
+async def admin_list_hero_figurines(request):
+    require_permission(request.auth, "cms.manage")
+    return [f async for f in HeroFigurine.objects.all().order_by("display_order", "id")]
+
+
+@router.post(
+    "/v-ctrl-x9k/hero-figurines",
+    response={201: HeroFigurineOutSchema},
+    auth=AsyncAdminAuthBearer(),
+)
+async def admin_create_hero_figurine(request, data: HeroFigurineWriteSchema):
+    require_permission(request.auth, "cms.manage")
+    base_key = slugify(data.key.strip() or data.title.strip()) or f"univers-{uuid.uuid4().hex[:6]}"
+    key = base_key
+    if await HeroFigurine.objects.filter(key=key).aexists():
+        key = f"{base_key}-{uuid.uuid4().hex[:4]}"
+
+    fig = await HeroFigurine.objects.acreate(
+        key=key,
+        badge=data.badge.strip(),
+        title=data.title.strip(),
+        subtitle=data.subtitle.strip(),
+        description=data.description.strip(),
+        target_url=data.target_url.strip(),
+        cta_label=data.cta_label.strip(),
+        model_url=data.model_url.strip() or "/models/estle-samurai.glb",
+        accent_color=data.accent_color.strip() or "#9A8253",
+        display_order=data.display_order,
+        is_active=data.is_active,
+    )
+    await record_audit(
+        request.auth,
+        "HERO_FIGURINE_CREATED",
+        f"Figurine 3D Hero ajoutée : {fig.title} -> {fig.target_url}",
+        "HeroFigurine",
+        str(fig.uid),
+    )
+    return 201, fig
+
+
+@router.put(
+    "/v-ctrl-x9k/hero-figurines/{figurine_id}",
+    response=HeroFigurineOutSchema,
+    auth=AsyncAdminAuthBearer(),
+)
+async def admin_update_hero_figurine(request, figurine_id: str, data: HeroFigurineWriteSchema):
+    require_permission(request.auth, "cms.manage")
+    fig_uid = parse_uuid(figurine_id, "Figurine 3D introuvable.")
+    fig = await HeroFigurine.objects.filter(uid=fig_uid).afirst()
+    if not fig:
+        raise HttpError(404, "Figurine 3D introuvable.")
+
+    fig.badge = data.badge.strip()
+    fig.title = data.title.strip()
+    fig.subtitle = data.subtitle.strip()
+    fig.description = data.description.strip()
+    fig.target_url = data.target_url.strip()
+    fig.cta_label = data.cta_label.strip()
+    fig.model_url = data.model_url.strip() or "/models/estle-samurai.glb"
+    fig.accent_color = data.accent_color.strip() or "#9A8253"
+    fig.display_order = data.display_order
+    fig.is_active = data.is_active
+    await fig.asave()
+    await record_audit(
+        request.auth,
+        "HERO_FIGURINE_UPDATED",
+        f"Figurine 3D Hero modifiée : {fig.title} -> {fig.target_url}",
+        "HeroFigurine",
+        str(fig.uid),
+    )
+    return fig
+
+
+@router.delete("/v-ctrl-x9k/hero-figurines/{figurine_id}", auth=AsyncAdminAuthBearer())
+async def admin_delete_hero_figurine(request, figurine_id: str):
+    require_permission(request.auth, "cms.manage")
+    fig_uid = parse_uuid(figurine_id, "Figurine 3D introuvable.")
+    deleted, _ = await HeroFigurine.objects.filter(uid=fig_uid).adelete()
+    if not deleted:
+        raise HttpError(404, "Figurine 3D introuvable.")
+    await record_audit(
+        request.auth,
+        "HERO_FIGURINE_DELETED",
+        f"Figurine 3D Hero supprimée ({fig_uid})",
+        "HeroFigurine",
+        str(fig_uid),
+    )
+    return {"deleted": True, "id": str(fig_uid)}
+
 
 
 

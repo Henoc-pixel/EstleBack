@@ -51,6 +51,8 @@ class CollectionSchema(BaseModel):
     accent_color: str
     showcase_index: int
     shader_type: str
+    hero_model_url: str = "/models/estle-samurai.glb"
+    show_in_hero: bool = True
     is_featured: bool
     is_active: bool = True
     product_count: int = 0
@@ -305,6 +307,8 @@ class AdminCollectionWriteSchema(BaseModel):
     accent_color: str = "#0E2920"
     showcase_index: int = 1
     shader_type: str = "cloth"
+    hero_model_url: str = "/models/estle-samurai.glb"
+    show_in_hero: bool = True
     is_featured: bool = True
     is_active: bool = True
 
@@ -698,5 +702,57 @@ class DropSubscriberOutSchema(BaseModel):
     email: str
     phone: str
     created_at: datetime
+
+
+class HeroFigurineOutSchema(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UidField
+    key: str
+    badge: str
+    title: str
+    subtitle: str
+    description: str
+    target_url: str
+    cta_label: str
+    model_url: str
+    accent_color: str
+    display_order: int
+    is_active: bool
+    created_at: datetime
+    updated_at: datetime
+
+
+class HeroFigurineWriteSchema(BaseModel):
+    key: str = Field("", max_length=80)
+    badge: str = Field(..., min_length=2, max_length=80)
+    title: str = Field(..., min_length=2, max_length=150)
+    subtitle: str = Field("", max_length=255)
+    description: str = ""
+    target_url: str = Field("/shop", min_length=1, max_length=300)
+    cta_label: str = Field("Explorer l'univers", min_length=1, max_length=80)
+    model_url: str = Field("/models/estle-samurai.glb", min_length=1, max_length=500)
+    accent_color: str = Field("#9A8253", max_length=20)
+    display_order: int = Field(10, ge=0)
+    is_active: bool = True
+
+
+class HeroFigurinePublicSchema(BaseModel):
+    id: str
+    key: str
+    source_type: str
+    source_slug: Optional[str] = None
+    badge: str
+    title: str
+    subtitle: str
+    description: str
+    target_url: str
+    cta_label: str
+    model_url: str
+    accent_color: str
+    display_order: int
+    is_active: bool
+    is_starting_universe: bool = True
+
 
 
