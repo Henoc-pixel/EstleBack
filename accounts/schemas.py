@@ -194,6 +194,8 @@ class CustomerSummarySchema(BaseModel):
 
 class AuditLogOutSchema(BaseModel):
     id: UidField
+    reference: str = ""
+    integrity_hash: str = ""
     actor_email: str
     action: str
     target_type: str

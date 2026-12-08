@@ -1,6 +1,24 @@
+import os
 import uuid
 from django.conf import settings
 from django.db import models
+
+
+def build_media_public_url(chemin_relatif: str) -> str:
+    """
+    Reconstruit dynamiquement l'URL publique d'un média à partir de son chemin relatif
+    et de R2_PUBLIC_URL. Ne stocke jamais le domaine en base de données.
+    """
+    rel = (chemin_relatif or "").strip().lstrip("/")
+    if not rel:
+        return ""
+    if rel.startswith(("http://", "https://")):
+        return rel
+    r2_public = getattr(settings, "R2_PUBLIC_URL", "").strip().rstrip("/")
+    if r2_public:
+        return f"{r2_public}/{rel}"
+    backend_base = os.getenv("BACKEND_PUBLIC_URL", "http://127.0.0.1:8000").strip().rstrip("/")
+    return f"{backend_base}/media/{rel}"
 
 
 class Collection(models.Model):
@@ -49,12 +67,10 @@ class Collection(models.Model):
 class Product(models.Model):
     uid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
     class CategoryChoices(models.TextChoices):
-        STREETWEAR = "STREETWEAR", "01 — STREETWEAR"
-        MEN = "MEN", "02 — MEN"
-        COLLECTIONS = "COLLECTIONS", "03 — COLLECTIONS"
-        NEW_ARRIVALS = "NEW_ARRIVALS", "04 — NEW ARRIVALS"
-        FOOTWEAR = "FOOTWEAR", "05 — FOOTWEAR"
-        ACCESSORIES = "ACCESSORIES", "06 — ACCESSORIES"
+        STREETWEAR = "STREETWEAR", "STREETWEAR"
+        GOTHIQUE = "GOTHIQUE", "GOTHIQUE"
+        FOOTWEAR = "FOOTWEAR", "FOOTWEAR"
+        ACCESSORIES = "ACCESSORIES", "ACCESSORIES"
 
     collection = models.ForeignKey(
         Collection,
@@ -63,8 +79,7 @@ class Product(models.Model):
         db_index=True,
     )
     category = models.CharField(
-        max_length=30,
-        choices=CategoryChoices.choices,
+        max_length=80,
         default=CategoryChoices.STREETWEAR,
         db_index=True,
     )
@@ -104,6 +119,52 @@ class Product(models.Model):
         return f"{self.name} ({self.price_fcfa} FCFA)"
 
 
+class MediaFolder(models.Model):
+    """Dossier virtuel de classement pour la médiathèque Cloudflare R2."""
+
+    uid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
+    nom = models.CharField(max_length=150, unique=True, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "media_folders"
+        verbose_name = "Dossier Médiathèque"
+        verbose_name_plural = "Dossiers Médiathèque"
+        ordering = ["nom"]
+
+    def __str__(self):
+        return self.nom
+
+
+class Media(models.Model):
+    """
+    Table locale 'medias' indexant les fichiers hébergés sur Cloudflare R2.
+    Stocke uniquement 'chemin_relatif' (jamais l'URL complète) afin de permettre
+    un changement transparent de R2_PUBLIC_URL en production.
+    """
+
+    uid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
+    nom_original = models.CharField(max_length=255)
+    chemin_relatif = models.CharField(max_length=500, unique=True, db_index=True)
+    dossier = models.CharField(max_length=150, default="general", db_index=True)
+    taille_octets = models.PositiveBigIntegerField(default=0)
+    type_mime = models.CharField(max_length=100, default="image/webp")
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        db_table = "medias"
+        verbose_name = "Média R2"
+        verbose_name_plural = "Médiathèque R2"
+        ordering = ["-created_at", "-id"]
+
+    @property
+    def public_url(self) -> str:
+        return build_media_public_url(self.chemin_relatif)
+
+    def __str__(self):
+        return f"[{self.dossier}] {self.nom_original} ({self.chemin_relatif})"
+
+
 class ProductImage(models.Model):
     uid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
     class ViewTypeChoices(models.TextChoices):
@@ -113,7 +174,15 @@ class ProductImage(models.Model):
         LOOKBOOK = "LOOKBOOK", "Silhouette Éditoriale"
 
     product = models.ForeignKey(Product, related_name="images", on_delete=models.CASCADE)
-    image_url = models.URLField(max_length=500)
+    media = models.ForeignKey(
+        Media,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="product_images",
+        db_index=True,
+    )
+    image_url = models.CharField(max_length=500, blank=True, default="")
     view_type = models.CharField(
         max_length=20, choices=ViewTypeChoices.choices, default=ViewTypeChoices.FRONT
     )
@@ -122,6 +191,17 @@ class ProductImage(models.Model):
 
     class Meta:
         ordering = ["display_order", "id"]
+
+    @property
+    def resolved_url(self) -> str:
+        if self.media_id and self.media:
+            return self.media.public_url
+        raw = (self.image_url or "").strip()
+        if not raw:
+            return ""
+        if raw.startswith(("http://", "https://", "/")):
+            return raw
+        return build_media_public_url(raw)
 
     def __str__(self):
         return f"{self.product.name} [{self.view_type}]"

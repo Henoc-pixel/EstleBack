@@ -21,6 +21,7 @@ DEFAULT_ROLES = [
         "permissions": [
             "dashboard.view",
             "products.manage",
+            "media.manage",
             "collections.manage",
             "looks.manage",
             "orders.view",
@@ -50,6 +51,7 @@ DEFAULT_ROLES = [
         "permissions": [
             "dashboard.view",
             "products.manage",
+            "media.manage",
             "collections.manage",
             "looks.manage",
             "settings.manage",

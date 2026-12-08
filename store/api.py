@@ -9,7 +9,7 @@ from django.db import transaction
 from django.db.models import Avg, Count, Q
 from django.utils import timezone
 from django.utils.text import slugify
-from ninja import File, Router, UploadedFile
+from ninja import File, Form, Router, UploadedFile
 from ninja.errors import HttpError
 from core.mailer import (
     fire_and_forget_email,
@@ -37,6 +37,8 @@ from .models import (
     DropSubscriber,
     FaqItem,
     HeroFigurine,
+    Media,
+    MediaFolder,
     NewsletterSubscriber,
     Order,
     OrderItem,
@@ -56,7 +58,14 @@ from .models import (
     LookPiece,
 )
 from .payments import init_payment_session, verify_wave_signature
+from .r2_storage import (
+    delete_from_r2,
+    get_r2_status,
+    sanitize_folder,
+    upload_webp_to_r2,
+)
 from .schemas import (
+    AdminImageInputSchema,
     AdminCollectionWriteSchema,
     AdminLookWriteSchema,
     AdminOrderStatusPatchSchema,
@@ -82,6 +91,12 @@ from .schemas import (
     HeroFigurinePublicSchema,
     HeroFigurineWriteSchema,
     LookOutSchema,
+    MediaFolderCreateSchema,
+    MediaFolderOutSchema,
+    MediaListOutSchema,
+    MediaOutSchema,
+    MediaStatusOutSchema,
+    MediaUpdateSchema,
     NewsletterOutSchema,
     NewsletterSubscribeSchema,
     OrderCreateSchema,
@@ -131,6 +146,18 @@ async def _get_rating_stats_map(product_ids: List[int]) -> Dict[int, Tuple[float
     return await sync_to_async(_query)()
 
 
+RECENT_DAYS_WINDOW = 14
+
+
+def _collection_category_key(col: Collection) -> str:
+    slug_low = (col.slug or "").strip().lower()
+    if slug_low == "footwear-archive":
+        return "FOOTWEAR"
+    if slug_low == "accessories-archive":
+        return "ACCESSORIES"
+    return slug_low.upper() if slug_low else "STREETWEAR"
+
+
 async def _serialize_product(
     p: Product,
     rating_map: Optional[Dict[int, Tuple[float, int]]] = None,
@@ -139,7 +166,12 @@ async def _serialize_product(
     if "images" in prefetched:
         images = sorted(list(prefetched["images"]), key=lambda img: (img.display_order, img.id))
     else:
-        images = [img async for img in ProductImage.objects.filter(product_id=p.id).order_by("display_order", "id")]
+        images = [
+            img
+            async for img in ProductImage.objects.filter(product_id=p.id)
+            .select_related("media")
+            .order_by("display_order", "id")
+        ]
 
     if "variants" in prefetched:
         variants = sorted(list(prefetched["variants"]), key=lambda v: v.id)
@@ -156,8 +188,21 @@ async def _serialize_product(
         avg_rating, rev_count = single_map.get(p.id, (0.0, 0))
 
     default_img = "https://images.unsplash.com/photo-1509631179647-0177331693ae?w=1200&auto=format&fit=crop&q=80"
-    primary_image = images[0].image_url if len(images) > 0 else default_img
-    secondary_image = images[1].image_url if len(images) > 1 else primary_image
+    primary_image = images[0].resolved_url if (len(images) > 0 and images[0].resolved_url) else default_img
+    secondary_image = images[1].resolved_url if (len(images) > 1 and images[1].resolved_url) else primary_image
+
+    serialized_images = [
+        {
+            "id": str(img.uid),
+            "media_id": str(img.media.uid) if (img.media_id and img.media) else None,
+            "chemin_relatif": img.media.chemin_relatif if (img.media_id and img.media) else None,
+            "image_url": img.resolved_url,
+            "view_type": img.view_type,
+            "caption": img.caption,
+            "display_order": img.display_order,
+        }
+        for img in images
+    ]
 
     return {
         "id": str(p.uid),
@@ -177,6 +222,10 @@ async def _serialize_product(
         "care_instructions": p.care_instructions,
         "shader_preset": p.shader_preset,
         "is_new_arrival": p.is_new_arrival,
+        "is_recent": bool(
+            p.is_new_arrival
+            or (p.created_at and p.created_at >= timezone.now() - timedelta(days=RECENT_DAYS_WINDOW))
+        ),
         "is_featured": p.is_featured,
         "is_out_of_stock_override": p.is_out_of_stock_override,
         "is_active": p.is_active,
@@ -186,7 +235,7 @@ async def _serialize_product(
         "review_count": rev_count,
         "primary_image": primary_image,
         "secondary_image": secondary_image,
-        "images": images,
+        "images": serialized_images,
         "variants": [
             {
                 "id": str(v.uid),
@@ -361,10 +410,10 @@ async def list_products(
     new_arrivals: Optional[bool] = None,
     search: Optional[str] = None,
 ):
-    qs = Product.objects.filter(is_active=True).select_related("collection").prefetch_related("images", "variants")
+    qs = Product.objects.filter(is_active=True).select_related("collection").prefetch_related("images__media", "variants")
 
     if category and category.upper() != "ALL":
-        qs = qs.filter(category=category.upper())
+        qs = qs.filter(Q(category__iexact=category) | Q(collection__slug__iexact=category))
     if collection_slug and collection_slug.lower() != "all":
         qs = qs.filter(collection__slug=collection_slug)
     if min_price is not None:
@@ -372,7 +421,8 @@ async def list_products(
     if max_price is not None:
         qs = qs.filter(price_fcfa__lte=max_price)
     if new_arrivals is True:
-        qs = qs.filter(is_new_arrival=True)
+        recent_cutoff = timezone.now() - timedelta(days=RECENT_DAYS_WINDOW)
+        qs = qs.filter(Q(is_new_arrival=True) | Q(created_at__gte=recent_cutoff)).order_by("-created_at")
     if search:
         qs = qs.filter(
             Q(name__icontains=search)
@@ -398,7 +448,7 @@ async def get_product(request, slug: str):
     try:
         p = await (
             Product.objects.select_related("collection")
-            .prefetch_related("images", "variants")
+            .prefetch_related("images__media", "variants")
             .aget(slug=slug, is_active=True)
         )
     except Product.DoesNotExist:
@@ -469,7 +519,7 @@ async def get_collection_detail(request, slug: str):
         p
         async for p in Product.objects.filter(collection_id=c.id, is_active=True)
         .select_related("collection")
-        .prefetch_related("images", "variants")
+        .prefetch_related("images__media", "variants")
     ]
     prod_rating_map = await _get_rating_stats_map([p.id for p in raw_products])
     products = [await _serialize_product(p, rating_map=prod_rating_map) for p in raw_products]
@@ -592,8 +642,13 @@ def _execute_atomic_order(data: OrderCreateSchema, user_id: Optional[int]) -> Or
             variant.stock -= req_item.quantity
             variant.save(update_fields=["stock"])
 
-            first_img = ProductImage.objects.filter(product_id=product.id).order_by("display_order").first()
-            img_url = first_img.image_url if first_img else ""
+            first_img = (
+                ProductImage.objects.select_related("media")
+                .filter(product_id=product.id)
+                .order_by("display_order")
+                .first()
+            )
+            img_url = first_img.resolved_url if first_img else ""
 
             line_total = product.price_fcfa * req_item.quantity
             subtotal_fcfa += line_total
@@ -828,7 +883,7 @@ async def admin_list_products(request):
         p
         async for p in Product.objects.all()
         .select_related("collection")
-        .prefetch_related("images", "variants")
+        .prefetch_related("images__media", "variants")
         .order_by("-created_at")
     ]
     rating_map = await _get_rating_stats_map([p.id for p in products])
@@ -836,6 +891,42 @@ async def admin_list_products(request):
     for p in products:
         out.append(await _serialize_product(p, rating_map=rating_map))
     return out
+
+
+async def _resolve_product_image_input(
+    img: AdminImageInputSchema,
+) -> Tuple[Optional[Media], str]:
+    """
+    Résout une entrée image produit vers un Media R2 (stocké uniquement via FK, jamais d'URL complète en BDD)
+    ou vers une URL externe historique (ex: Unsplash) si non gérée par la médiathèque.
+    """
+    if img.media_id:
+        try:
+            m_uid = parse_uuid(img.media_id, "Média introuvable.")
+            media_obj = await Media.objects.filter(uid=m_uid).afirst()
+            if media_obj:
+                return media_obj, ""
+        except HttpError:
+            pass
+
+    raw_url = (img.image_url or "").strip()
+    if not raw_url:
+        return None, ""
+
+    candidate_rel = raw_url.lstrip("/")
+    r2_public = getattr(settings, "R2_PUBLIC_URL", "").strip().rstrip("/")
+    if r2_public and raw_url.startswith(r2_public + "/"):
+        candidate_rel = raw_url[len(r2_public) + 1 :].lstrip("/")
+    elif "/media/" in raw_url and raw_url.startswith(("http://127.0.0.1", "http://localhost")):
+        candidate_rel = raw_url.split("/media/", 1)[1].lstrip("/")
+
+    if candidate_rel and not candidate_rel.startswith(("http://", "https://")):
+        media_obj = await Media.objects.filter(chemin_relatif=candidate_rel).afirst()
+        if media_obj:
+            return media_obj, ""
+        return None, candidate_rel
+
+    return None, raw_url
 
 
 @router.post("/v-ctrl-x9k/products", response={201: ProductSchema}, auth=AsyncAdminAuthBearer())
@@ -852,7 +943,7 @@ async def admin_create_product(request, data: AdminProductWriteSchema):
     sku = data.sku or f"ETSLE-{uuid.uuid4().hex[:6].upper()}"
     p = await Product.objects.acreate(
         collection=col,
-        category=data.category,
+        category=_collection_category_key(col),
         name=data.name,
         slug=slug,
         sku=sku,
@@ -871,9 +962,13 @@ async def admin_create_product(request, data: AdminProductWriteSchema):
     )
 
     for idx, img in enumerate(data.images):
+        media_obj, fallback_url = await _resolve_product_image_input(img)
+        if not media_obj and not fallback_url:
+            continue
         await ProductImage.objects.acreate(
             product=p,
-            image_url=img.image_url,
+            media=media_obj,
+            image_url="" if media_obj else fallback_url,
             view_type=img.view_type,
             caption=img.caption,
             display_order=img.display_order or idx,
@@ -918,7 +1013,7 @@ async def admin_update_product(request, product_id: str, data: AdminProductWrite
         raise HttpError(400, "Collection introuvable.")
 
     p.collection = col
-    p.category = data.category
+    p.category = _collection_category_key(col)
     p.name = data.name
     p.price_fcfa = data.price_fcfa
     p.compare_at_price_fcfa = data.compare_at_price_fcfa
@@ -937,9 +1032,13 @@ async def admin_update_product(request, product_id: str, data: AdminProductWrite
     if data.images:
         await ProductImage.objects.filter(product_id=p.id).adelete()
         for idx, img in enumerate(data.images):
+            media_obj, fallback_url = await _resolve_product_image_input(img)
+            if not media_obj and not fallback_url:
+                continue
             await ProductImage.objects.acreate(
                 product=p,
-                image_url=img.image_url,
+                media=media_obj,
+                image_url="" if media_obj else fallback_url,
                 view_type=img.view_type,
                 caption=img.caption,
                 display_order=img.display_order or idx,
@@ -989,8 +1088,48 @@ async def admin_update_variant_stock(request, variant_id: str, data: AdminVarian
 @router.delete("/v-ctrl-x9k/products/{product_id}", response=dict, auth=AsyncAdminAuthBearer())
 async def admin_delete_product(request, product_id: str):
     prod_uid = parse_uuid(product_id, "Produit introuvable.")
-    await Product.objects.filter(uid=prod_uid).adelete()
-    return {"deleted": True, "id": str(prod_uid)}
+    p = await Product.objects.filter(uid=prod_uid).afirst()
+    if not p:
+        raise HttpError(404, "Produit introuvable.")
+
+    if await OrderItem.objects.filter(product_id=p.id).aexists():
+        p.is_active = False
+        await p.asave(update_fields=["is_active"])
+        return {
+            "deleted": False,
+            "archived": True,
+            "id": str(prod_uid),
+            "message": "Article lié à des commandes existantes : désactivé du catalogue pour préserver l'historique.",
+        }
+
+    # Récupérer les médias R2 liés avant suppression du produit
+    linked_media_ids = [
+        mid
+        async for mid in ProductImage.objects.filter(
+            product_id=p.id, media_id__isnull=False
+        ).values_list("media_id", flat=True)
+    ]
+
+    await p.adelete()
+
+    # Supprimer sur Cloudflare R2 les images qui ne sont plus utilisées ailleurs
+    cleaned_r2_keys: List[str] = []
+    for mid in set(linked_media_ids):
+        still_used = await ProductImage.objects.filter(media_id=mid).aexists()
+        if not still_used:
+            media_obj = await Media.objects.filter(id=mid).afirst()
+            if media_obj:
+                rel_key = media_obj.chemin_relatif
+                await sync_to_async(delete_from_r2)(rel_key)
+                await media_obj.adelete()
+                cleaned_r2_keys.append(rel_key)
+
+    return {
+        "deleted": True,
+        "archived": False,
+        "id": str(prod_uid),
+        "cleaned_media": cleaned_r2_keys,
+    }
 
 
 PROTECTED_COLLECTION_SLUGS = {"streetwear", "gothique"}
@@ -1058,6 +1197,7 @@ async def admin_update_collection(request, collection_id: str, data: AdminCollec
 
     is_protected = c.slug in PROTECTED_COLLECTION_SLUGS
 
+    prev_slug = c.slug
     c.code = data.code
     c.name = data.name
     if not is_protected and data.slug and data.slug != c.slug:
@@ -1078,6 +1218,10 @@ async def admin_update_collection(request, collection_id: str, data: AdminCollec
     c.is_featured = data.is_featured
     c.is_active = True if is_protected else data.is_active
     await c.asave()
+    if c.slug != prev_slug:
+        await Product.objects.filter(collection_id=c.id).aupdate(
+            category=_collection_category_key(c)
+        )
     await record_audit(
         request.auth,
         "COLLECTION_UPDATED",
@@ -1106,15 +1250,33 @@ async def admin_delete_collection(request, collection_id: str):
                     f"La collection par défaut '{col.name}' est protégée et ne peut jamais être supprimée.",
                 )
             Look.objects.filter(collection_id=col.id).update(collection=None)
-            fallback = Collection.objects.exclude(id=col.id).order_by("showcase_index", "id").first()
+            fallback = (
+                Collection.objects.exclude(id=col.id)
+                .filter(is_active=True)
+                .order_by("showcase_index", "id")
+                .first()
+                or Collection.objects.exclude(id=col.id).order_by("showcase_index", "id").first()
+            )
             prod_count = Product.objects.filter(collection_id=col.id).count()
             if prod_count > 0:
                 if not fallback:
-                    raise HttpError(400, "Impossible de supprimer la dernière collection contenant des produits.")
-                Product.objects.filter(collection_id=col.id).update(collection=fallback)
+                    raise HttpError(
+                        400,
+                        "Impossible de supprimer la dernière collection contenant des articles.",
+                    )
+                fallback_cat = _collection_category_key(fallback)
+                Product.objects.filter(collection_id=col.id).update(
+                    collection=fallback,
+                    category=fallback_cat,
+                )
             col_name = col.name
             col.delete()
-            return {"deleted": True, "id": str(col_uid), "message": f"Collection '{col_name}' supprimée.", "col_name": col_name}
+            msg = (
+                f"Collection '{col_name}' supprimée ({prod_count} article(s) transféré(s) vers '{fallback.name}')."
+                if prod_count > 0 and fallback
+                else f"Collection '{col_name}' supprimée."
+            )
+            return {"deleted": True, "id": str(col_uid), "message": msg, "col_name": col_name}
 
     res = await _delete()
     await record_audit(
@@ -1547,10 +1709,10 @@ def _serialize_review(r: ProductReview, include_email: bool = False) -> dict:
     first_img = ""
     prefetched = getattr(r.product, "_prefetched_objects_cache", {})
     if "images" in prefetched and prefetched["images"]:
-        first_img = prefetched["images"][0].image_url
+        first_img = prefetched["images"][0].resolved_url
     else:
-        img_obj = r.product.images.first()
-        first_img = img_obj.image_url if img_obj else ""
+        img_obj = r.product.images.select_related("media").first()
+        first_img = img_obj.resolved_url if img_obj else ""
 
     return {
         "id": str(r.uid),
@@ -2149,27 +2311,305 @@ def _is_valid_image_bytes(content: bytes) -> bool:
     return False
 
 
-# --- UPLOAD D'IMAGES RÉEL POUR L'ADMIN (PRODUCTS / COLLECTIONS / LOOKS) ---
+# --- MÉDIATHÈQUE CLOUDFLARE R2 (CRUD + OPTIMISATION WEBP + RBAC) ---
+MEDIA_READ_PERMS = (
+    "media.manage",
+    "products.manage",
+    "collections.manage",
+    "looks.manage",
+    "drops.manage",
+    "cms.manage",
+)
+
+
+def _require_media_read(user) -> None:
+    if not user or not any(user.has_estle_perm(p) for p in MEDIA_READ_PERMS):
+        raise HttpError(403, "Permission requise : media.manage")
+
+
+def _require_media_write(user) -> None:
+    require_permission(user, "media.manage")
+
+
+def _serialize_media(m: Media, usage_count: int = 0) -> dict:
+    return {
+        "id": str(m.uid),
+        "nom_original": m.nom_original,
+        "chemin_relatif": m.chemin_relatif,
+        "url": m.public_url,
+        "dossier": m.dossier,
+        "taille_octets": m.taille_octets,
+        "type_mime": m.type_mime,
+        "usage_count": usage_count,
+        "created_at": m.created_at,
+    }
+
+
+async def _list_media_folders_with_counts() -> List[dict]:
+    def _query():
+        counts = dict(
+            Media.objects.values_list("dossier")
+            .annotate(total=Count("id"))
+            .values_list("dossier", "total")
+        )
+        folder_names = set(counts.keys())
+        for name in MediaFolder.objects.values_list("nom", flat=True):
+            folder_names.add(name)
+        folder_names.add("general")
+        return [{"nom": name, "count": counts.get(name, 0)} for name in sorted(folder_names)]
+
+    return await sync_to_async(_query)()
+
+
+@router.get("/v-ctrl-x9k/media/status", response=MediaStatusOutSchema, auth=AsyncAdminAuthBearer())
+async def admin_media_status(request):
+    _require_media_read(request.auth)
+    return get_r2_status()
+
+
+@router.get("/v-ctrl-x9k/media/folders", response=List[MediaFolderOutSchema], auth=AsyncAdminAuthBearer())
+async def admin_media_folders(request):
+    _require_media_read(request.auth)
+    return await _list_media_folders_with_counts()
+
+
+@router.post("/v-ctrl-x9k/media/folders", response={201: MediaFolderOutSchema}, auth=AsyncAdminAuthBearer())
+async def admin_create_media_folder(request, data: MediaFolderCreateSchema):
+    _require_media_write(request.auth)
+    clean_name = sanitize_folder(data.nom)
+    await MediaFolder.objects.aget_or_create(nom=clean_name)
+    count = await Media.objects.filter(dossier=clean_name).acount()
+    await record_audit(
+        request.auth,
+        "MEDIA_FOLDER_CREATED",
+        f"Dossier médiathèque créé : {clean_name}",
+        "MediaFolder",
+        clean_name,
+    )
+    return 201, {"nom": clean_name, "count": count}
+
+
+@router.get("/v-ctrl-x9k/media", response=MediaListOutSchema, auth=AsyncAdminAuthBearer())
+async def admin_list_media(
+    request,
+    dossier: Optional[str] = None,
+    search: Optional[str] = None,
+    page: int = 1,
+    page_size: int = 40,
+):
+    """
+    Liste les médias exclusivement depuis la table locale 'medias' (0 requête Classe A sur R2).
+    """
+    _require_media_read(request.auth)
+    page = max(1, page)
+    page_size = max(1, min(120, page_size))
+
+    def _query():
+        qs = Media.objects.annotate(usage_count=Count("product_images", distinct=True))
+        if dossier and dossier.strip() and dossier.strip().upper() != "ALL":
+            clean_d = sanitize_folder(dossier)
+            qs = qs.filter(Q(dossier=clean_d) | Q(dossier__startswith=f"{clean_d}/"))
+        if search and search.strip():
+            q = search.strip()
+            qs = qs.filter(
+                Q(nom_original__icontains=q)
+                | Q(chemin_relatif__icontains=q)
+                | Q(dossier__icontains=q)
+            )
+        total = qs.count()
+        offset = (page - 1) * page_size
+        rows = list(qs.order_by("-created_at", "-id")[offset : offset + page_size])
+        return total, rows
+
+    total, rows = await sync_to_async(_query)()
+    folders = await _list_media_folders_with_counts()
+    return {
+        "items": [_serialize_media(m, usage_count=getattr(m, "usage_count", 0)) for m in rows],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "folders": folders,
+        "r2_status": get_r2_status(),
+    }
+
+
+@router.post("/v-ctrl-x9k/media/upload", response={201: List[MediaOutSchema]}, auth=AsyncAdminAuthBearer())
+async def admin_media_upload(
+    request,
+    files: List[UploadedFile] = File(...),
+    dossier: str = Form("general"),
+):
+    _require_media_write(request.auth)
+    if not files:
+        raise HttpError(400, "Aucun fichier image fourni.")
+
+    clean_folder = sanitize_folder(dossier)
+    await MediaFolder.objects.aget_or_create(nom=clean_folder)
+
+    created_items: List[dict] = []
+    for f in files:
+        raw_bytes = f.read()
+        orig_name = Path(f.name or "image.webp").name
+        try:
+            uploaded = await sync_to_async(upload_webp_to_r2)(raw_bytes, orig_name, clean_folder)
+        except ValueError as exc:
+            raise HttpError(400, str(exc))
+        except RuntimeError as exc:
+            raise HttpError(503, str(exc))
+
+        media_obj = await Media.objects.acreate(
+            nom_original=orig_name,
+            chemin_relatif=uploaded["chemin_relatif"],
+            dossier=uploaded["dossier"],
+            taille_octets=uploaded["taille_octets"],
+            type_mime=uploaded["type_mime"],
+        )
+        created_items.append(_serialize_media(media_obj, usage_count=0))
+
+    await record_audit(
+        request.auth,
+        "MEDIA_UPLOADED",
+        f"{len(created_items)} image(s) WebP envoyée(s) dans '{clean_folder}'",
+        "Media",
+        created_items[0]["id"] if created_items else "",
+    )
+    return 201, created_items
+
+
+@router.post("/v-ctrl-x9k/media/{media_id}/replace", response=MediaOutSchema, auth=AsyncAdminAuthBearer())
+async def admin_media_replace(
+    request,
+    media_id: str,
+    file: UploadedFile = File(...),
+):
+    """
+    Remplace une image existante : uploade la nouvelle en WebP sur R2, met à jour la BDD,
+    puis supprime l'ancien fichier sur Cloudflare R2.
+    """
+    _require_media_write(request.auth)
+    m_uid = parse_uuid(media_id, "Média introuvable.")
+    media_obj = await Media.objects.filter(uid=m_uid).afirst()
+    if not media_obj:
+        raise HttpError(404, "Média introuvable.")
+
+    old_rel_path = media_obj.chemin_relatif
+    raw_bytes = file.read()
+    orig_name = Path(file.name or media_obj.nom_original).name
+
+    try:
+        uploaded = await sync_to_async(upload_webp_to_r2)(raw_bytes, orig_name, media_obj.dossier)
+    except ValueError as exc:
+        raise HttpError(400, str(exc))
+    except RuntimeError as exc:
+        raise HttpError(503, str(exc))
+
+    media_obj.nom_original = orig_name
+    media_obj.chemin_relatif = uploaded["chemin_relatif"]
+    media_obj.taille_octets = uploaded["taille_octets"]
+    media_obj.type_mime = uploaded["type_mime"]
+    await media_obj.asave(
+        update_fields=["nom_original", "chemin_relatif", "taille_octets", "type_mime"]
+    )
+
+    if old_rel_path and old_rel_path != media_obj.chemin_relatif:
+        await sync_to_async(delete_from_r2)(old_rel_path)
+
+    await record_audit(
+        request.auth,
+        "MEDIA_REPLACED",
+        f"Image remplacée : {old_rel_path} -> {media_obj.chemin_relatif}",
+        "Media",
+        str(media_obj.uid),
+    )
+    usage_count = await ProductImage.objects.filter(media_id=media_obj.id).acount()
+    return _serialize_media(media_obj, usage_count=usage_count)
+
+
+@router.patch("/v-ctrl-x9k/media/{media_id}", response=MediaOutSchema, auth=AsyncAdminAuthBearer())
+async def admin_media_update(request, media_id: str, data: MediaUpdateSchema):
+    _require_media_write(request.auth)
+    m_uid = parse_uuid(media_id, "Média introuvable.")
+    media_obj = await Media.objects.filter(uid=m_uid).afirst()
+    if not media_obj:
+        raise HttpError(404, "Média introuvable.")
+
+    clean_folder = sanitize_folder(data.dossier)
+    await MediaFolder.objects.aget_or_create(nom=clean_folder)
+    media_obj.dossier = clean_folder
+    await media_obj.asave(update_fields=["dossier"])
+    await record_audit(
+        request.auth,
+        "MEDIA_MOVED",
+        f"Image déplacée vers le dossier '{clean_folder}' : {media_obj.chemin_relatif}",
+        "Media",
+        str(media_obj.uid),
+    )
+    usage_count = await ProductImage.objects.filter(media_id=media_obj.id).acount()
+    return _serialize_media(media_obj, usage_count=usage_count)
+
+
+@router.delete("/v-ctrl-x9k/media/{media_id}", response=dict, auth=AsyncAdminAuthBearer())
+async def admin_media_delete(request, media_id: str):
+    """
+    Supprime l'image de la médiathèque (BDD) et supprime automatiquement l'objet sur Cloudflare R2.
+    """
+    _require_media_write(request.auth)
+    m_uid = parse_uuid(media_id, "Média introuvable.")
+    media_obj = await Media.objects.filter(uid=m_uid).afirst()
+    if not media_obj:
+        raise HttpError(404, "Média introuvable.")
+
+    rel_path = media_obj.chemin_relatif
+    await ProductImage.objects.filter(media_id=media_obj.id, image_url="").adelete()
+    await media_obj.adelete()
+    r2_deleted = await sync_to_async(delete_from_r2)(rel_path)
+    await record_audit(
+        request.auth,
+        "MEDIA_DELETED",
+        f"Image supprimée de la BDD et de R2 : {rel_path}",
+        "Media",
+        str(m_uid),
+    )
+    return {"deleted": True, "id": str(m_uid), "chemin_relatif": rel_path, "r2_deleted": r2_deleted}
+
+
+# --- UPLOAD D'IMAGES RÉEL POUR L'ADMIN (COMPATIBLE R2 + WEBP + MÉDIATHÈQUE) ---
 @router.post("/v-ctrl-x9k/upload-image", auth=AsyncAdminAuthBearer())
-async def admin_upload_image(request, file: UploadedFile = File(...)):
-    allowed_ext = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif"}
-    ext = Path(file.name or "image.webp").suffix.lower()
-    if ext not in allowed_ext:
-        raise HttpError(400, "Format d'image non supporté (JPG, PNG, WEBP, AVIF uniquement).")
-
+async def admin_upload_image(
+    request,
+    file: UploadedFile = File(...),
+    dossier: str = Form("general"),
+):
+    _require_media_read(request.auth)
     content = file.read()
-    if len(content) > 10 * 1024 * 1024:
-        raise HttpError(400, "Image trop lourde (10 Mo maximum).")
-    if not _is_valid_image_bytes(content):
-        raise HttpError(400, "Le fichier envoyé n'est pas une image valide.")
+    orig_name = Path(file.name or "image.webp").name
+    clean_folder = sanitize_folder(dossier)
+    await MediaFolder.objects.aget_or_create(nom=clean_folder)
 
-    upload_dir = Path(settings.MEDIA_ROOT) / "uploads"
-    upload_dir.mkdir(parents=True, exist_ok=True)
-    filename = f"estle-{uuid.uuid4().hex[:12]}{ext}"
-    dest = upload_dir / filename
-    dest.write_bytes(content)
-    public_base = os.getenv("BACKEND_PUBLIC_URL", "http://127.0.0.1:8000").rstrip("/")
-    return {"url": f"{public_base}/media/uploads/{filename}", "filename": filename}
+    try:
+        uploaded = await sync_to_async(upload_webp_to_r2)(content, orig_name, clean_folder)
+    except ValueError as exc:
+        raise HttpError(400, str(exc))
+    except RuntimeError as exc:
+        raise HttpError(503, str(exc))
+
+    media_obj = await Media.objects.acreate(
+        nom_original=orig_name,
+        chemin_relatif=uploaded["chemin_relatif"],
+        dossier=uploaded["dossier"],
+        taille_octets=uploaded["taille_octets"],
+        type_mime=uploaded["type_mime"],
+    )
+    return {
+        "id": str(media_obj.uid),
+        "media_id": str(media_obj.uid),
+        "url": media_obj.public_url,
+        "chemin_relatif": media_obj.chemin_relatif,
+        "dossier": media_obj.dossier,
+        "filename": media_obj.nom_original,
+        "taille_octets": media_obj.taille_octets,
+        "type_mime": media_obj.type_mime,
+    }
 
 
 @router.post("/v-ctrl-x9k/upload-model", auth=AsyncAdminAuthBearer())

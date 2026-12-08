@@ -6,6 +6,7 @@ from django.db import models
 ALL_PERMISSIONS = [
     {"code": "dashboard.view", "label": "Tableau de bord & KPIs", "group": "Général"},
     {"code": "products.manage", "label": "Gérer les produits, prix & stocks", "group": "Catalogue"},
+    {"code": "media.manage", "label": "Gérer la Médiathèque Cloudflare R2 (images & dossiers)", "group": "Catalogue"},
     {"code": "collections.manage", "label": "Gérer les collections & vitrines", "group": "Catalogue"},
     {"code": "looks.manage", "label": "Gérer les Looks & Silhouettes 360°", "group": "Catalogue"},
     {"code": "drops.manage", "label": "Gérer les Drops, lancements & alertes VIP", "group": "Catalogue"},

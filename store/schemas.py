@@ -18,6 +18,8 @@ class ProductImageSchema(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: UidField
+    media_id: Optional[str] = None
+    chemin_relatif: Optional[str] = None
     image_url: str
     view_type: str
     caption: str
@@ -79,6 +81,7 @@ class ProductSchema(BaseModel):
     care_instructions: str
     shader_preset: str
     is_new_arrival: bool
+    is_recent: bool = False
     is_featured: bool
     is_out_of_stock_override: bool
     is_active: bool
@@ -254,7 +257,8 @@ class AdminReviewModerateSchema(BaseModel):
 
 # --- ADMIN CRUD SCHEMAS ---
 class AdminImageInputSchema(BaseModel):
-    image_url: str
+    media_id: Optional[str] = None
+    image_url: str = ""
     view_type: str = "FRONT"
     caption: str = ""
     display_order: int = 0
@@ -270,7 +274,7 @@ class AdminVariantInputSchema(BaseModel):
 
 class AdminProductWriteSchema(BaseModel):
     collection_id: str
-    category: str = "STREETWEAR"
+    category: Optional[str] = None
     name: str
     slug: Optional[str] = None
     sku: Optional[str] = None
@@ -753,6 +757,50 @@ class HeroFigurinePublicSchema(BaseModel):
     display_order: int
     is_active: bool
     is_starting_universe: bool = True
+
+
+# --- MÉDIATHÈQUE CLOUDFLARE R2 ---
+class MediaStatusOutSchema(BaseModel):
+    r2_configured: bool
+    storage_mode: str
+    bucket_name: str
+    public_url: str
+    webp_quality: int
+    max_image_width: int
+
+
+class MediaFolderOutSchema(BaseModel):
+    nom: str
+    count: int
+
+
+class MediaFolderCreateSchema(BaseModel):
+    nom: str = Field(..., min_length=1, max_length=150)
+
+
+class MediaUpdateSchema(BaseModel):
+    dossier: str = Field(..., min_length=1, max_length=150)
+
+
+class MediaOutSchema(BaseModel):
+    id: str
+    nom_original: str
+    chemin_relatif: str
+    url: str
+    dossier: str
+    taille_octets: int
+    type_mime: str
+    usage_count: int = 0
+    created_at: datetime
+
+
+class MediaListOutSchema(BaseModel):
+    items: List[MediaOutSchema]
+    total: int
+    page: int
+    page_size: int
+    folders: List[MediaFolderOutSchema]
+    r2_status: MediaStatusOutSchema
 
 
 

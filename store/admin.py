@@ -1,6 +1,8 @@
 from django.contrib import admin
 from .models import (
     Collection,
+    Media,
+    MediaFolder,
     Order,
     OrderItem,
     PaymentMethodConfig,
@@ -21,6 +23,20 @@ class ProductImageInline(admin.TabularInline):
 class ProductVariantInline(admin.TabularInline):
     model = ProductVariant
     extra = 1
+
+
+@admin.register(MediaFolder)
+class MediaFolderAdmin(admin.ModelAdmin):
+    list_display = ("nom", "created_at")
+    search_fields = ("nom",)
+
+
+@admin.register(Media)
+class MediaAdmin(admin.ModelAdmin):
+    list_display = ("nom_original", "dossier", "chemin_relatif", "taille_octets", "type_mime", "created_at")
+    list_filter = ("dossier", "type_mime")
+    search_fields = ("nom_original", "chemin_relatif", "dossier")
+    readonly_fields = ("uid", "created_at")
 
 
 @admin.register(Collection)

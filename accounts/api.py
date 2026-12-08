@@ -1105,12 +1105,40 @@ async def mark_all_admin_notifications_read(request):
     return {"ok": True}
 
 
+def _audit_reference(log) -> str:
+    return f"AUD-{log.created_at:%Y%m%d}-{log.uid.hex[:8].upper()}"
+
+
+def _audit_integrity_hash(log) -> str:
+    import hashlib
+    import json
+
+    canonical = json.dumps(
+        {
+            "uid": str(log.uid),
+            "created_at": log.created_at.isoformat(),
+            "actor_email": log.actor_email,
+            "action": log.action,
+            "target_type": log.target_type,
+            "target_id": log.target_id,
+            "summary": log.summary,
+            "metadata": log.metadata or {},
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+        default=str,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest().upper()
+
+
 @router.get("/v-ctrl-x9k/audit-logs", response=List[AuditLogOutSchema], auth=AsyncAdminAuthBearer())
 async def list_audit_logs(request):
     require_permission(request.auth, "audit.view")
     return [
         {
             "id": str(log.uid),
+            "reference": _audit_reference(log),
+            "integrity_hash": _audit_integrity_hash(log),
             "actor_email": log.actor_email,
             "action": log.action,
             "target_type": log.target_type,
@@ -1119,7 +1147,7 @@ async def list_audit_logs(request):
             "metadata": log.metadata or {},
             "created_at": log.created_at,
         }
-        async for log in AuditLog.objects.all().order_by("-created_at")[:100]
+        async for log in AuditLog.objects.all().order_by("-created_at")[:300]
     ]
 
 
