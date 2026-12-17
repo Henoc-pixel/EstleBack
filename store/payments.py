@@ -116,7 +116,9 @@ def init_payment_session(
 def verify_wave_signature(raw_body: bytes, signature_header: str) -> bool:
     """Vérifie la signature HMAC-SHA256 Wave-Signature en production."""
     if not WAVE_WEBHOOK_SECRET:
-        return True
+        from django.conf import settings
+        # En production (DEBUG=False), rejeter tout webhook non signé
+        return bool(getattr(settings, "DEBUG", False))
     if not signature_header:
         return False
     parts = dict(
@@ -131,3 +133,40 @@ def verify_wave_signature(raw_body: bytes, signature_header: str) -> bool:
         WAVE_WEBHOOK_SECRET.encode("utf-8"), signed_payload, hashlib.sha256
     ).hexdigest()
     return hmac.compare_digest(expected, v1)
+
+
+def verify_cinetpay_transaction(tx_id: str, expected_amount_fcfa: int) -> bool:
+    """
+    Vérifie serveur-à-serveur auprès de l'API officielle CinetPay v2 qu'une transaction
+    a réellement été payée (status == ACCEPTED) et pour le montant exact attendu.
+    Empêche toute falsification de webhook POST /payments/webhook/cinetpay.
+    """
+    if not tx_id:
+        return False
+    if not (CINETPAY_API_KEY and CINETPAY_SITE_ID):
+        from django.conf import settings
+        # En production (DEBUG=False), rejeter tout webhook CinetPay non vérifiable
+        return bool(getattr(settings, "DEBUG", False))
+
+    payload = json.dumps(
+        {
+            "apikey": CINETPAY_API_KEY,
+            "site_id": CINETPAY_SITE_ID,
+            "transaction_id": tx_id,
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        "https://api-checkout.cinetpay.com/v2/payment/check",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            tx_data = data.get("data") or {}
+            status = str(tx_data.get("status") or "").upper()
+            paid_amount = int(float(tx_data.get("amount") or 0))
+            return status == "ACCEPTED" and paid_amount >= int(expected_amount_fcfa)
+    except Exception:
+        return False

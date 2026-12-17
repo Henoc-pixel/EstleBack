@@ -102,10 +102,14 @@ class CustomUser(AbstractBaseUser, PermissionsMixin):
     extra_permissions = models.JSONField(default=list, blank=True)
     job_title = models.CharField(max_length=120, blank=True)
 
-    # Sécurité 2FA (TOTP)
+    # Sécurité 2FA (TOTP chiffré au repos) & Verrouillage progressif / Alerte IP
     is_2fa_enabled = models.BooleanField(default=False)
-    totp_secret = models.CharField(max_length=64, blank=True)
+    totp_secret = models.CharField(max_length=255, blank=True)
     backup_codes = models.JSONField(default=list, blank=True)
+    failed_login_attempts = models.PositiveSmallIntegerField(default=0)
+    locked_until = models.DateTimeField(null=True, blank=True)
+    last_login_ip = models.CharField(max_length=64, blank=True, default="")
+    last_login_user_agent = models.CharField(max_length=255, blank=True, default="")
 
     is_active = models.BooleanField(default=True)
     is_staff = models.BooleanField(default=False)
@@ -291,4 +295,32 @@ class EmailVerificationCode(models.Model):
 
     def __str__(self):
         return f"OTP({self.email}) used={self.used}"
+
+
+class RefreshTokenRecord(models.Model):
+    """
+    Registre de rotation et révocation des Refresh Tokens (Blacklist + détection de vol de session).
+    Si un token déjà utilisé est rejoué, toute sa famille (family_id) est immédiatement révoquée.
+    """
+
+    uid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
+    jti = models.CharField(max_length=64, unique=True, db_index=True)
+    family_id = models.CharField(max_length=64, db_index=True)
+    user = models.ForeignKey(
+        CustomUser,
+        related_name="refresh_tokens",
+        on_delete=models.CASCADE,
+    )
+    expires_at = models.DateTimeField(db_index=True)
+    used_at = models.DateTimeField(null=True, blank=True)
+    revoked_at = models.DateTimeField(null=True, blank=True)
+    ip_address = models.CharField(max_length=64, blank=True, default="")
+    user_agent = models.CharField(max_length=255, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"Refresh({self.user.email}, jti={self.jti[:8]})"
 

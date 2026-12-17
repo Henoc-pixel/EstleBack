@@ -1,16 +1,21 @@
 import json
 import os
 import secrets
+import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import List
+from datetime import timedelta
+from typing import List, Optional
 from asgiref.sync import sync_to_async
 from django.contrib.auth import get_user_model
 from django.db.models import Count, Q, Sum
+from django.http import HttpResponse, JsonResponse
+from django.utils import timezone
 from django.utils.text import slugify
 from ninja import Router, Schema
 from ninja.errors import HttpError
+from core.crypto import decrypt_secret, encrypt_secret
 from core.mailer import (
     fire_and_forget_email,
     render_otp_verification_email,
@@ -18,18 +23,30 @@ from core.mailer import (
     render_welcome_email,
     send_brevo_email,
 )
+from core.turnstile import verify_turnstile_token
 from core.uid_utils import parse_uuid
-from store.models import Order, Product, ProductVariant
+from store.models import Order, Product, ProductReview, ProductVariant, WishlistItem
 from .auth_helpers import (
     AsyncAdminAuthBearer,
     AsyncAuthBearer,
+    REFRESH_COOKIE_NAME,
+    clear_auth_cookies,
     create_notification,
     create_token,
     decode_token,
     record_audit,
     require_permission,
+    set_auth_cookies,
 )
-from .models import ALL_PERMISSIONS, AuditLog, CustomerAddress, EmailVerificationCode, Notification, StaffRole
+from .models import (
+    ALL_PERMISSIONS,
+    AuditLog,
+    CustomerAddress,
+    EmailVerificationCode,
+    Notification,
+    RefreshTokenRecord,
+    StaffRole,
+)
 from .schemas import (
     AddressOutSchema,
     AddressWriteSchema,
@@ -141,7 +158,7 @@ async def send_verification_code(request, data: SendVerificationCodeSchema):
     }
 
 
-@router.post("/register", response={201: TokenResponseSchema})
+@router.post("/register")
 async def register(request, data: RegisterSchema):
     from django.utils import timezone
 
@@ -195,15 +212,44 @@ async def register(request, data: RegisterSchema):
     w_subject, w_html = render_welcome_email(user.first_name, site_url)
     fire_and_forget_email(to=user.email, subject=w_subject, html_body=w_html)
 
-    from datetime import timedelta
-
     remember = bool(getattr(data, "remember_me", False))
-    access_ttl = timedelta(days=30) if remember else None
-    refresh_ttl = timedelta(days=60) if remember else None
-    access_token = create_token(user.id, token_type="access", expires_delta=access_ttl)
-    refresh_token = create_token(user.id, token_type="refresh", expires_delta=refresh_ttl)
+    return await _issue_session_response(request, user, remember=remember, status_code=201)
 
-    return 201, {
+
+def _req_ip_and_ua(request) -> tuple[str, str]:
+    xff = (request.META.get("HTTP_X_FORWARDED_FOR") or "").strip()
+    ip = xff.split(",")[0].strip()[:64] if xff else (request.META.get("REMOTE_ADDR") or "")[:64]
+    ua = (request.META.get("HTTP_USER_AGENT") or "")[:255]
+    return ip, ua
+
+
+async def _issue_session_response(request, user, remember: bool = False, status_code: int = 200, family_id: str | None = None):
+    """Émet access + refresh rotatif enregistré en BDD et attache les cookies HttpOnly + CSRF."""
+    access_ttl = timedelta(days=30) if remember else timedelta(hours=12)
+    refresh_ttl = timedelta(days=60) if remember else timedelta(days=14)
+    fam = family_id or uuid.uuid4().hex
+    refresh_jti = uuid.uuid4().hex
+    ip, ua = _req_ip_and_ua(request)
+
+    access_token = create_token(user.id, token_type="access", expires_delta=access_ttl, user=user)
+    refresh_token = create_token(
+        user.id,
+        token_type="refresh",
+        expires_delta=refresh_ttl,
+        user=user,
+        jti=refresh_jti,
+        family_id=fam,
+    )
+    await RefreshTokenRecord.objects.acreate(
+        jti=refresh_jti,
+        family_id=fam,
+        user=user,
+        expires_at=timezone.now() + refresh_ttl,
+        ip_address=ip,
+        user_agent=ua,
+    )
+
+    body = {
         "access_token": access_token,
         "refresh_token": refresh_token,
         "token_type": "Bearer",
@@ -211,24 +257,82 @@ async def register(request, data: RegisterSchema):
         "temp_token": "",
         "user": _serialize_user(user),
     }
+    resp = JsonResponse(body, status=status_code)
+    set_auth_cookies(resp, access_token, refresh_token, remember=remember)
+    return resp
 
 
-@router.post("/login", response=TokenResponseSchema)
+async def _handle_post_login_security(request, user) -> None:
+    """Réinitialise le verrouillage progressif et alerte par e-mail si connexion admin depuis nouvelle IP."""
+    ip, ua = _req_ip_and_ua(request)
+    prev_ip = (user.last_login_ip or "").strip()
+    is_admin = bool(user.is_staff or user.is_superuser or user.account_type == "COLLABORATOR")
+
+    user.failed_login_attempts = 0
+    user.locked_until = None
+    user.last_login_ip = ip
+    user.last_login_user_agent = ua
+    await user.asave(
+        update_fields=["failed_login_attempts", "locked_until", "last_login_ip", "last_login_user_agent"]
+    )
+
+    if is_admin and prev_ip and ip and ip != prev_ip:
+        await record_audit(
+            user,
+            "ADMIN_NEW_IP_LOGIN",
+            f"Connexion administrateur depuis une nouvelle IP ({ip}, précédente : {prev_ip})",
+            "User",
+            str(user.uid),
+        )
+        fire_and_forget_email(
+            to=user.email,
+            subject="[ALERTE SÉCURITÉ ETSLE] Connexion admin depuis un nouvel appareil/IP",
+            html_body=(
+                f"<p>Bonjour {user.full_name},</p>"
+                f"<p>Une connexion à votre espace administrateur ETSLE vient d'être effectuée depuis une nouvelle adresse IP : "
+                f"<strong>{ip}</strong> (précédente : {prev_ip}).</p>"
+                f"<p>Appareil : <code>{ua[:160]}</code></p>"
+                f"<p>Si vous n'êtes pas à l'origine de cette connexion, changez immédiatement votre mot de passe.</p>"
+            ),
+        )
+
+
+@router.post("/login")
 async def login(request, data: LoginSchema):
+    ip, _ = _req_ip_and_ua(request)
+    turnstile_tok = request.headers.get("X-Turnstile-Token", "")
+    if not verify_turnstile_token(turnstile_tok, ip):
+        raise HttpError(400, "Vérification anti-bot Cloudflare Turnstile requise.")
+
     try:
         user = await User.objects.select_related("role").aget(email=data.email.lower())
     except User.DoesNotExist:
         raise HttpError(401, "Identifiants invalides.")
 
+    if user.locked_until and user.locked_until > timezone.now():
+        remaining_min = max(1, int((user.locked_until - timezone.now()).total_seconds() // 60) + 1)
+        raise HttpError(
+            429,
+            f"Compte temporairement verrouillé suite à plusieurs échecs. Réessayez dans {remaining_min} min.",
+        )
+
     valid = await sync_to_async(user.check_password)(data.password)
     if not valid:
+        user.failed_login_attempts = int(user.failed_login_attempts or 0) + 1
+        if user.failed_login_attempts >= 10:
+            user.locked_until = timezone.now() + timedelta(minutes=30)
+        elif user.failed_login_attempts >= 8:
+            user.locked_until = timezone.now() + timedelta(minutes=15)
+        elif user.failed_login_attempts >= 5:
+            user.locked_until = timezone.now() + timedelta(minutes=5)
+        await user.asave(update_fields=["failed_login_attempts", "locked_until"])
         raise HttpError(401, "Identifiants invalides.")
 
     if not user.is_active:
         raise HttpError(403, "Ce compte a été désactivé.")
 
     if user.is_2fa_enabled and user.totp_secret:
-        temp_token = create_token(user.id, token_type="2fa_temp")
+        temp_token = create_token(user.id, token_type="2fa_temp", user=user)
         return {
             "access_token": "",
             "refresh_token": "",
@@ -238,25 +342,12 @@ async def login(request, data: LoginSchema):
             "user": _serialize_user(user),
         }
 
-    from datetime import timedelta
-
+    await _handle_post_login_security(request, user)
     remember = bool(getattr(data, "remember_me", False))
-    access_ttl = timedelta(days=30) if remember else None
-    refresh_ttl = timedelta(days=60) if remember else None
-    access_token = create_token(user.id, token_type="access", expires_delta=access_ttl)
-    refresh_token = create_token(user.id, token_type="refresh", expires_delta=refresh_ttl)
-
-    return {
-        "access_token": access_token,
-        "refresh_token": refresh_token,
-        "token_type": "Bearer",
-        "requires_2fa": False,
-        "temp_token": "",
-        "user": _serialize_user(user),
-    }
+    return await _issue_session_response(request, user, remember=remember, status_code=200)
 
 
-@router.post("/2fa/verify", response=TokenResponseSchema)
+@router.post("/2fa/verify")
 async def verify_2fa_login(request, data: TwoFactorVerifyLoginSchema):
     payload = decode_token(data.temp_token)
     if not payload or payload.get("token_type") != "2fa_temp":
@@ -270,7 +361,7 @@ async def verify_2fa_login(request, data: TwoFactorVerifyLoginSchema):
         raise HttpError(401, "Utilisateur introuvable.")
 
     raw_code = data.code.strip().upper()
-    is_valid_totp = verify_totp_code(user.totp_secret, raw_code)
+    is_valid_totp = verify_totp_code(decrypt_secret(user.totp_secret), raw_code)
     is_valid_backup = False
 
     if not is_valid_totp and isinstance(user.backup_codes, list):
@@ -283,22 +374,9 @@ async def verify_2fa_login(request, data: TwoFactorVerifyLoginSchema):
     if not is_valid_totp and not is_valid_backup:
         raise HttpError(401, "Code 2FA ou code de secours invalide.")
 
-    from datetime import timedelta
-
+    await _handle_post_login_security(request, user)
     remember = bool(getattr(data, "remember_me", False))
-    access_ttl = timedelta(days=30) if remember else None
-    refresh_ttl = timedelta(days=60) if remember else None
-    access_token = create_token(user.id, token_type="access", expires_delta=access_ttl)
-    refresh_token = create_token(user.id, token_type="refresh", expires_delta=refresh_ttl)
-
-    return {
-        "access_token": access_token,
-        "refresh_token": refresh_token,
-        "token_type": "Bearer",
-        "requires_2fa": False,
-        "temp_token": "",
-        "user": _serialize_user(user),
-    }
+    return await _issue_session_response(request, user, remember=remember, status_code=200)
 
 
 def _verify_google_credential(credential: str) -> dict:
@@ -367,7 +445,7 @@ def _verify_google_credential(credential: str) -> dict:
     }
 
 
-@router.post("/google", response=TokenResponseSchema)
+@router.post("/google")
 async def google_auth(request, data: GoogleAuthSchema):
     profile = await sync_to_async(_verify_google_credential)(data.credential)
 
@@ -393,7 +471,7 @@ async def google_auth(request, data: GoogleAuthSchema):
         raise HttpError(403, "Ce compte a été désactivé.")
 
     if user.is_2fa_enabled and user.totp_secret:
-        temp_token = create_token(user.id, token_type="2fa_temp")
+        temp_token = create_token(user.id, token_type="2fa_temp", user=user)
         return {
             "access_token": "",
             "refresh_token": "",
@@ -403,22 +481,9 @@ async def google_auth(request, data: GoogleAuthSchema):
             "user": _serialize_user(user),
         }
 
-    from datetime import timedelta
-
+    await _handle_post_login_security(request, user)
     remember = bool(getattr(data, "remember_me", False))
-    access_ttl = timedelta(days=30) if remember else None
-    refresh_ttl = timedelta(days=60) if remember else None
-    access_token = create_token(user.id, token_type="access", expires_delta=access_ttl)
-    refresh_token = create_token(user.id, token_type="refresh", expires_delta=refresh_ttl)
-
-    return {
-        "access_token": access_token,
-        "refresh_token": refresh_token,
-        "token_type": "Bearer",
-        "requires_2fa": False,
-        "temp_token": "",
-        "user": _serialize_user(user),
-    }
+    return await _issue_session_response(request, user, remember=remember, status_code=200)
 
 
 # ============================================================================
@@ -453,6 +518,9 @@ async def change_password(request, data: ChangePasswordSchema):
         raise HttpError(400, "Le mot de passe actuel est incorrect.")
     await sync_to_async(user.set_password)(data.new_password)
     await user.asave()
+    await RefreshTokenRecord.objects.filter(user_id=user.id, revoked_at__isnull=True).aupdate(
+        revoked_at=timezone.now()
+    )
     await record_audit(user, "PASSWORD_CHANGED", f"Mot de passe modifié par {user.email}", "User", str(user.id))
     return {"success": True, "message": "Mot de passe mis à jour avec succès."}
 
@@ -461,7 +529,7 @@ async def change_password(request, data: ChangePasswordSchema):
 async def setup_2fa(request):
     user = request.auth
     secret = generate_totp_secret()
-    user.totp_secret = secret
+    user.totp_secret = encrypt_secret(secret)
     await user.asave(update_fields=["totp_secret"])
     otpauth_uri = build_otpauth_uri(user.email, secret, issuer="ETSLE")
     qr_url = f"https://api.qrserver.com/v1/create-qr-code/?size=220x220&data={urllib.parse.quote(otpauth_uri)}"
@@ -477,7 +545,7 @@ async def enable_2fa(request, data: TwoFactorCodeSchema):
     user = request.auth
     if not user.totp_secret:
         raise HttpError(400, "Veuillez d'abord initialiser la configuration 2FA.")
-    if not verify_totp_code(user.totp_secret, data.code):
+    if not verify_totp_code(decrypt_secret(user.totp_secret), data.code):
         raise HttpError(400, "Code à 6 chiffres invalide. Vérifiez votre application Authenticator.")
 
     codes = generate_backup_codes(6)
@@ -499,7 +567,7 @@ async def disable_2fa(request, data: TwoFactorDisableSchema):
     if data.password:
         verified = await sync_to_async(user.check_password)(data.password)
     if not verified and data.code and user.totp_secret:
-        verified = verify_totp_code(user.totp_secret, data.code)
+        verified = verify_totp_code(decrypt_secret(user.totp_secret), data.code)
     if not verified:
         raise HttpError(400, "Mot de passe ou code 2FA requis pour désactiver la 2FA.")
 
@@ -826,6 +894,8 @@ async def update_collaborator(request, collab_id: str, data: CollaboratorUpdateS
         user = await User.objects.select_related("role").aget(uid=collab_uid, account_type="COLLABORATOR")
     except User.DoesNotExist:
         raise HttpError(404, "Collaborateur introuvable.")
+    if user.is_superuser and not request.auth.is_superuser:
+        raise HttpError(403, "Seul un Super Admin peut modifier un compte Super Admin.")
 
     if data.first_name is not None:
         user.first_name = data.first_name.strip()
@@ -870,6 +940,8 @@ async def reset_collaborator_2fa(request, collab_id: str):
         user = await User.objects.select_related("role").aget(uid=collab_uid, account_type="COLLABORATOR")
     except User.DoesNotExist:
         raise HttpError(404, "Collaborateur introuvable.")
+    if user.is_superuser and not request.auth.is_superuser:
+        raise HttpError(403, "Seul un Super Admin peut réinitialiser la 2FA d'un Super Admin.")
     user.is_2fa_enabled = False
     user.totp_secret = ""
     user.backup_codes = []
@@ -1220,6 +1292,221 @@ async def reset_password(request, payload: ResetPasswordSchema):
     user = rec.user
     user.set_password(new_password)
     await user.asave(update_fields=["password"])
+    await RefreshTokenRecord.objects.filter(user_id=user.id, revoked_at__isnull=True).aupdate(
+        revoked_at=timezone.now()
+    )
     rec.used = True
     await rec.asave(update_fields=["used"])
     return {"ok": True, "message": "Votre mot de passe a été mis à jour avec succès."}
+
+
+# ============================================================================
+# 7. ROTATION REFRESH TOKEN + LOGOUT COOKIE + CONFORMITÉ RGPD / ARTCI
+# ============================================================================
+
+class RefreshTokenInSchema(Schema):
+    refresh_token: Optional[str] = None
+
+
+class AccountAnonymizeSchema(Schema):
+    password: str = ""
+    confirm: str = ""
+
+
+@router.post("/refresh")
+async def refresh_session_token(request, data: Optional[RefreshTokenInSchema] = None):
+    """
+    Rotation stricte des Refresh Tokens + détection de réutilisation (vol de session).
+    Si un refresh token déjà consommé est rejoué, toute sa famille est révoquée immédiatement.
+    """
+    raw_token = (
+        (data.refresh_token if data and data.refresh_token else "")
+        or request.COOKIES.get(REFRESH_COOKIE_NAME, "")
+    ).strip()
+    if not raw_token:
+        raise HttpError(401, "Refresh token manquant.")
+
+    payload = decode_token(raw_token)
+    if not payload or payload.get("token_type") != "refresh":
+        raise HttpError(401, "Refresh token invalide ou expiré.")
+
+    jti = payload.get("jti") or ""
+    fam = payload.get("fam") or ""
+    user_id = payload.get("user_id")
+
+    rec = await RefreshTokenRecord.objects.select_related("user", "user__role").filter(jti=jti).afirst()
+    if not rec or rec.user_id != user_id:
+        raise HttpError(401, "Session introuvable ou révoquée.")
+
+    now = timezone.now()
+    if rec.revoked_at is not None or rec.expires_at <= now:
+        raise HttpError(401, "Refresh token révoqué ou expiré.")
+
+    # Détection de vol de session : un token déjà utilisé est rejoué !
+    if rec.used_at is not None:
+        await RefreshTokenRecord.objects.filter(family_id=rec.family_id, revoked_at__isnull=True).aupdate(
+            revoked_at=now
+        )
+        await record_audit(
+            rec.user,
+            "REFRESH_TOKEN_REPLAY_DETECTED",
+            f"Réutilisation suspecte d'un refresh token (famille {rec.family_id[:8]} révoquée)",
+            "User",
+            str(rec.user.uid),
+        )
+        resp = JsonResponse({"detail": "Activité suspecte détectée : session révoquée par sécurité."}, status=401)
+        clear_auth_cookies(resp)
+        return resp
+
+    if not rec.user.is_active:
+        raise HttpError(403, "Compte désactivé.")
+
+    rec.used_at = now
+    await rec.asave(update_fields=["used_at"])
+    return await _issue_session_response(request, rec.user, remember=False, status_code=200, family_id=fam or rec.family_id)
+
+
+@router.post("/logout")
+async def logout_session(request):
+    """Révoque le refresh token actif et supprime tous les cookies HttpOnly + CSRF."""
+    raw_token = request.COOKIES.get(REFRESH_COOKIE_NAME, "").strip()
+    if raw_token:
+        payload = decode_token(raw_token)
+        if payload and payload.get("jti"):
+            await RefreshTokenRecord.objects.filter(jti=payload["jti"], revoked_at__isnull=True).aupdate(
+                revoked_at=timezone.now()
+            )
+    resp = JsonResponse({"ok": True, "message": "Déconnexion sécurisée effectuée."})
+    clear_auth_cookies(resp)
+    return resp
+
+
+@router.get("/me/export", auth=AsyncAuthBearer())
+async def export_my_personal_data(request):
+    """Conformité RGPD / ARTCI (Droit d'accès & portabilité) : export JSON complet."""
+    user = request.auth
+
+    @sync_to_async
+    def _gather() -> dict:
+        addresses = [
+            {
+                "label": a.label,
+                "recipient_name": a.recipient_name,
+                "phone": a.phone,
+                "city": a.city,
+                "commune": a.commune,
+                "address_details": a.address_details,
+                "created_at": a.created_at.isoformat(),
+            }
+            for a in CustomerAddress.objects.filter(user_id=user.id)
+        ]
+        orders = [
+            {
+                "order_number": o.order_number,
+                "status": o.status,
+                "payment_status": o.payment_status,
+                "payment_method": o.payment_method,
+                "total_fcfa": o.total_fcfa,
+                "city": o.city,
+                "commune": o.commune,
+                "cgv_accepted_at": o.cgv_accepted_at.isoformat() if o.cgv_accepted_at else None,
+                "cgv_version": o.cgv_version,
+                "created_at": o.created_at.isoformat(),
+            }
+            for o in Order.objects.filter(Q(user_id=user.id) | Q(email__iexact=user.email)).order_by("-created_at")[:200]
+        ]
+        reviews = [
+            {
+                "product": r.product.name if r.product else "",
+                "rating": r.rating,
+                "title": r.title,
+                "comment": r.comment,
+                "created_at": r.created_at.isoformat(),
+            }
+            for r in ProductReview.objects.select_related("product").filter(user_id=user.id)[:200]
+        ]
+        wishlist = [
+            {"product": w.product.name, "slug": w.product.slug, "added_at": w.created_at.isoformat()}
+            for w in WishlistItem.objects.select_related("product").filter(user_id=user.id)[:200]
+        ]
+        return {
+            "exported_at": timezone.now().isoformat(),
+            "framework": "RGPD / ARTCI (Loi n°2013-450 Côte d'Ivoire)",
+            "profile": {
+                "uid": str(user.uid),
+                "email": user.email,
+                "first_name": user.first_name,
+                "last_name": user.last_name,
+                "phone_number": user.phone_number,
+                "default_city": user.default_city,
+                "default_commune": user.default_commune,
+                "default_address": user.default_address,
+                "date_joined": user.date_joined.isoformat(),
+            },
+            "addresses": addresses,
+            "orders": orders,
+            "reviews": reviews,
+            "wishlist": wishlist,
+        }
+
+    payload = await _gather()
+    resp = HttpResponse(
+        json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"),
+        content_type="application/json; charset=utf-8",
+    )
+    resp["Content-Disposition"] = 'attachment; filename="etsle-mes-donnees.json"'
+    return resp
+
+
+@router.post("/me/anonymize", auth=AsyncAuthBearer())
+async def anonymize_my_account(request, data: AccountAnonymizeSchema):
+    """
+    Conformité RGPD / ARTCI (Droit à l'effacement) :
+    Anonymise toutes les données personnelles tout en préservant les écritures comptables des commandes.
+    """
+    user = request.auth
+    if user.is_superuser:
+        raise HttpError(400, "Le compte Super Admin principal ne peut pas être auto-anonymisé.")
+
+    if data.confirm.strip().upper() != "SUPPRIMER":
+        raise HttpError(400, "Veuillez saisir le mot 'SUPPRIMER' pour confirmer l'anonymisation définitive.")
+
+    if user.has_usable_password():
+        if not data.password or not await sync_to_async(user.check_password)(data.password):
+            raise HttpError(400, "Mot de passe actuel incorrect.")
+
+    old_email = user.email
+    anon_email = f"deleted-{user.uid.hex[:12]}@anonymized.etsle"
+
+    @sync_to_async
+    def _anonymize():
+        CustomerAddress.objects.filter(user_id=user.id).delete()
+        WishlistItem.objects.filter(user_id=user.id).delete()
+        RefreshTokenRecord.objects.filter(user_id=user.id, revoked_at__isnull=True).update(
+            revoked_at=timezone.now()
+        )
+        user.email = anon_email
+        user.first_name = "Compte"
+        user.last_name = "Anonymisé"
+        user.phone_number = ""
+        user.default_address = ""
+        user.is_2fa_enabled = False
+        user.totp_secret = ""
+        user.backup_codes = []
+        user.is_active = False
+        user.set_unusable_password()
+        user.save()
+
+    await _anonymize()
+    await record_audit(
+        None,
+        "ACCOUNT_ANONYMIZED_RGPD",
+        f"Compte anonymisé à la demande du client ({old_email} -> {anon_email})",
+        "User",
+        str(user.uid),
+    )
+    resp = JsonResponse(
+        {"ok": True, "message": "Votre compte et vos données personnelles ont été anonymisés avec succès."}
+    )
+    clear_auth_cookies(resp)
+    return resp

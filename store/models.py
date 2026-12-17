@@ -313,6 +313,13 @@ class Order(models.Model):
     subtotal_fcfa = models.PositiveIntegerField(default=0)
     shipping_fee_fcfa = models.PositiveIntegerField(default=2000)
     total_fcfa = models.PositiveIntegerField(default=0)
+    carrier_name = models.CharField(max_length=120, blank=True, default="")
+    tracking_number = models.CharField(max_length=120, blank=True, default="")
+    tracking_url = models.CharField(max_length=500, blank=True, default="")
+    idempotency_key = models.CharField(max_length=120, unique=True, null=True, blank=True, db_index=True)
+    cgv_accepted_at = models.DateTimeField(null=True, blank=True)
+    cgv_accepted_ip = models.CharField(max_length=64, blank=True, default="")
+    cgv_version = models.CharField(max_length=32, blank=True, default="2026.1")
     notes = models.TextField(blank=True)
     delivered_at = models.DateTimeField(null=True, blank=True, db_index=True)
     created_at = models.DateTimeField(auto_now_add=True, db_index=True)
@@ -364,6 +371,7 @@ class Look(models.Model):
     title = models.CharField(max_length=200)
     season = models.CharField(max_length=150, default="AW26 • ABIDJAN STUDIO")
     silhouette_image = models.URLField(max_length=600)
+    back_silhouette_image = models.CharField(max_length=600, blank=True, default="")
     styling_notes = models.TextField(blank=True)
     coordinates = models.CharField(max_length=150, default="5.3599° N • 4.0083° W")
     display_order = models.PositiveIntegerField(default=0, db_index=True)
@@ -778,6 +786,28 @@ class CompanySettings(models.Model):
     instagram_url = models.CharField(max_length=300, default="", blank=True)
     tiktok_handle = models.CharField(max_length=80, default="@etsle.official", blank=True)
     tiktok_url = models.CharField(max_length=300, default="", blank=True)
+    shipping_free_threshold_fcfa = models.PositiveIntegerField(
+        default=180000,
+        help_text="Seuil (en FCFA) à partir duquel la livraison Abidjan est offerte (0 = désactivé).",
+    )
+    shipping_abidjan_center_fcfa = models.PositiveIntegerField(
+        default=2000,
+        help_text="Tarif livraison Abidjan Centre (Cocody, Plateau, Marcory, Zone 4, Treichville, Koumassi, Port-Bouët).",
+    )
+    shipping_abidjan_periphery_fcfa = models.PositiveIntegerField(
+        default=3000,
+        help_text="Tarif livraison Abidjan Périphérie (communes listées ci-dessous).",
+    )
+    shipping_interior_fcfa = models.PositiveIntegerField(
+        default=5000,
+        help_text="Tarif livraison Intérieur du pays / Expédition nationale.",
+    )
+    shipping_periphery_communes = models.CharField(
+        max_length=400,
+        default="yopougon,abobo,bingerville,anyama,grand-bassam,songon",
+        blank=True,
+        help_text="Communes d'Abidjan périphérique séparées par des virgules.",
+    )
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
@@ -934,6 +964,91 @@ class DropSubscriber(models.Model):
 
     def __str__(self):
         return f"{self.email} -> {self.drop.code}"
+
+
+class EditorialCampaign(models.Model):
+    """Campagne Éditoriale de mode (Lookbook haute couture) gérée depuis l'administration."""
+
+    uid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
+    collection = models.ForeignKey(
+        Collection,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="editorial_campaigns",
+    )
+    code = models.CharField(max_length=60, default="CAMPAGNE 01")
+    title = models.CharField(max_length=160)
+    slug = models.SlugField(max_length=160, unique=True, db_index=True)
+    season = models.CharField(max_length=100, default="AUTOMNE — HIVER 2026")
+    subtitle = models.CharField(max_length=255, blank=True)
+    manifesto = models.TextField(blank=True)
+    editorial_quote = models.CharField(max_length=255, blank=True)
+    cover_image = models.CharField(max_length=500)
+    video_url = models.CharField(max_length=500, blank=True)
+    location = models.CharField(max_length=160, default="ABIDJAN, CÔTE D'IVOIRE")
+    photographer = models.CharField(max_length=140, blank=True, default="Atelier Visuel ETSLE")
+    art_director = models.CharField(max_length=140, blank=True, default="Direction Artistique ETSLE")
+    stylist = models.CharField(max_length=140, blank=True, default="Maison ETSLE")
+    models_cast = models.CharField(max_length=255, blank=True)
+    accent_color = models.CharField(max_length=20, default="#9A8253")
+    display_order = models.PositiveSmallIntegerField(default=1, db_index=True)
+    is_featured = models.BooleanField(default=False)
+    is_active = models.BooleanField(default=True, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "Campagne Éditoriale"
+        verbose_name_plural = "Campagnes Éditoriales"
+        ordering = ["-is_featured", "display_order", "-created_at"]
+
+    def __str__(self):
+        return f"[{self.code}] {self.title}"
+
+
+class EditorialShot(models.Model):
+    """Planche photographique d'une Campagne Éditoriale, optionnellement reliée à un Look 360°."""
+
+    class LayoutVariant(models.TextChoices):
+        FULL = "FULL", "Pleine largeur"
+        PORTRAIT = "PORTRAIT", "Portrait"
+        LANDSCAPE = "LANDSCAPE", "Paysage"
+        DIPTYCH = "DIPTYCH", "Diptyque"
+
+    uid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
+    campaign = models.ForeignKey(
+        EditorialCampaign,
+        on_delete=models.CASCADE,
+        related_name="shots",
+    )
+    image_url = models.CharField(max_length=500)
+    layout_variant = models.CharField(
+        max_length=24,
+        choices=LayoutVariant.choices,
+        default=LayoutVariant.PORTRAIT,
+    )
+    plate_code = models.CharField(max_length=40, default="PLANCHE 01")
+    title = models.CharField(max_length=160, blank=True)
+    caption = models.TextField(blank=True)
+    look = models.ForeignKey(
+        Look,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="editorial_shots",
+    )
+    display_order = models.PositiveSmallIntegerField(default=1, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        verbose_name = "Planche Éditoriale"
+        verbose_name_plural = "Planches Éditoriales"
+        ordering = ["display_order", "id"]
+
+    def __str__(self):
+        return f"{self.campaign.code} • {self.plate_code}"
+
 
 
 

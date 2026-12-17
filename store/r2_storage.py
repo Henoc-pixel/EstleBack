@@ -17,6 +17,32 @@ logger = logging.getLogger(__name__)
 
 ALLOWED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".bmp", ".tiff"}
 MAX_UPLOAD_BYTES = 15 * 1024 * 1024  # 15 Mo avant compression WebP
+MAX_GLB_UPLOAD_BYTES = 25 * 1024 * 1024  # 25 Mo max pour les modèles 3D .glb
+
+# Les 10 modèles 3D par défaut stockés dans le projet (frontestle/public/models/) — PROTÉGÉS, JAMAIS SUPPRIMABLES
+DEFAULT_HERO_GLB_URL = "/models/estle-samurai.glb"
+DEFAULT_HERO_GLB_SLOTS = [
+    {"slot": 1, "key": "default-streetwear-1", "label": "Défaut #01 — Streetwear (Gauche 1)", "side": "left", "collection_slug": "streetwear", "url": DEFAULT_HERO_GLB_URL, "protected": True},
+    {"slot": 2, "key": "default-gothique-1", "label": "Défaut #02 — Gothique (Droite 1)", "side": "right", "collection_slug": "gothique", "url": DEFAULT_HERO_GLB_URL, "protected": True},
+    {"slot": 3, "key": "default-streetwear-2", "label": "Défaut #03 — Streetwear (Gauche 2)", "side": "left", "collection_slug": "streetwear", "url": DEFAULT_HERO_GLB_URL, "protected": True},
+    {"slot": 4, "key": "default-gothique-2", "label": "Défaut #04 — Gothique (Droite 2)", "side": "right", "collection_slug": "gothique", "url": DEFAULT_HERO_GLB_URL, "protected": True},
+    {"slot": 5, "key": "default-streetwear-3", "label": "Défaut #05 — Streetwear (Gauche 3)", "side": "left", "collection_slug": "streetwear", "url": DEFAULT_HERO_GLB_URL, "protected": True},
+    {"slot": 6, "key": "default-gothique-3", "label": "Défaut #06 — Gothique (Droite 3)", "side": "right", "collection_slug": "gothique", "url": DEFAULT_HERO_GLB_URL, "protected": True},
+    {"slot": 7, "key": "default-streetwear-4", "label": "Défaut #07 — Streetwear (Gauche 4)", "side": "left", "collection_slug": "streetwear", "url": DEFAULT_HERO_GLB_URL, "protected": True},
+    {"slot": 8, "key": "default-gothique-4", "label": "Défaut #08 — Gothique (Droite 4)", "side": "right", "collection_slug": "gothique", "url": DEFAULT_HERO_GLB_URL, "protected": True},
+    {"slot": 9, "key": "default-streetwear-5", "label": "Défaut #09 — Streetwear (Gauche 5)", "side": "left", "collection_slug": "streetwear", "url": DEFAULT_HERO_GLB_URL, "protected": True},
+    {"slot": 10, "key": "default-gothique-5", "label": "Défaut #10 — Gothique (Droite 5)", "side": "right", "collection_slug": "gothique", "url": DEFAULT_HERO_GLB_URL, "protected": True},
+]
+
+
+def is_protected_default_glb(url: str) -> bool:
+    """Retourne True si l'URL pointe vers un modèle 3D par défaut du projet (/models/...)."""
+    clean = (url or "").strip()
+    if not clean:
+        return True
+    if clean.startswith("/models/") or clean.startswith("models/"):
+        return True
+    return any(slot["url"] == clean for slot in DEFAULT_HERO_GLB_SLOTS)
 
 
 def is_r2_configured() -> bool:
@@ -35,7 +61,7 @@ def get_r2_status() -> Dict[str, object]:
     configured = is_r2_configured()
     return {
         "r2_configured": configured,
-        "storage_mode": "r2" if configured else "local_fallback",
+        "storage_mode": "r2" if configured else "unconfigured",
         "bucket_name": getattr(settings, "R2_BUCKET_NAME", "") or "",
         "public_url": getattr(settings, "R2_PUBLIC_URL", "") or "",
         "webp_quality": getattr(settings, "R2_WEBP_QUALITY", 80),
@@ -167,32 +193,24 @@ def upload_webp_to_r2(
     webp_bytes = convert_image_to_webp(raw_bytes)
     clean_folder, chemin_relatif = build_relative_path(original_filename, dossier)
 
-    if is_r2_configured():
-        try:
-            client = get_r2_client()
-            client.put_object(
-                Bucket=settings.R2_BUCKET_NAME,
-                Key=chemin_relatif,
-                Body=webp_bytes,
-                ContentType="image/webp",
-                CacheControl="public, max-age=31536000, immutable",
-            )
-            storage_mode = "r2"
-        except (BotoCoreError, ClientError) as exc:
-            logger.exception("Erreur lors de l'upload vers Cloudflare R2 (%s)", chemin_relatif)
-            raise RuntimeError(f"Échec de l'envoi vers Cloudflare R2 : {exc}") from exc
-    elif settings.DEBUG:
-        media_root = Path(settings.MEDIA_ROOT).resolve()
-        dest = (media_root / chemin_relatif).resolve()
-        if not dest.is_relative_to(media_root):
-            raise ValueError("Chemin de destination invalide.")
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(webp_bytes)
-        storage_mode = "local_fallback"
-    else:
+    if not is_r2_configured():
         raise RuntimeError(
-            "Cloudflare R2 n'est pas configuré dans l'environnement (.env)."
+            "Cloudflare R2 n'est pas configuré dans l'environnement (.env). Le stockage local des images est désactivé."
         )
+
+    try:
+        client = get_r2_client()
+        client.put_object(
+            Bucket=settings.R2_BUCKET_NAME,
+            Key=chemin_relatif,
+            Body=webp_bytes,
+            ContentType="image/webp",
+            CacheControl="public, max-age=31536000, immutable",
+        )
+        storage_mode = "r2"
+    except (BotoCoreError, ClientError) as exc:
+        logger.exception("Erreur lors de l'upload vers Cloudflare R2 (%s)", chemin_relatif)
+        raise RuntimeError(f"Échec de l'envoi vers Cloudflare R2 : {exc}") from exc
 
     return {
         "chemin_relatif": chemin_relatif,
@@ -230,5 +248,113 @@ def delete_from_r2(chemin_relatif: str) -> bool:
             deleted = True
     except OSError as exc:
         logger.warning("Erreur suppression locale pour '%s' : %s", key, exc)
+
+    return deleted
+
+
+def upload_glb_to_r2(
+    raw_bytes: bytes,
+    original_filename: str,
+    dossier: str = "models/custom",
+) -> Dict[str, object]:
+    """
+    Valide un fichier 3D .glb binaire et l'uploade exclusivement sur Cloudflare R2.
+    Aucun stockage local n'est effectué pour les modèles personnalisés afin de ne pas alourdir le projet.
+    """
+    if not raw_bytes:
+        raise ValueError("Le fichier 3D envoyé est vide.")
+    if len(raw_bytes) > MAX_GLB_UPLOAD_BYTES:
+        raise ValueError("Modèle 3D trop lourd (25 Mo maximum).")
+
+    ext = Path(original_filename or "model.glb").suffix.lower()
+    if ext != ".glb":
+        raise ValueError("Format 3D non supporté (.glb binaire uniquement).")
+    if len(raw_bytes) < 12 or raw_bytes[:4] != b"glTF":
+        raise ValueError("Le fichier envoyé n'est pas un fichier .glb binaire valide.")
+
+    if not is_r2_configured():
+        raise RuntimeError(
+            "Cloudflare R2 n'est pas configuré dans l'environnement (.env). L'import de modèles 3D personnalisés nécessite R2."
+        )
+
+    clean_folder = sanitize_folder(dossier)
+    clean_base = sanitize_filename_base(original_filename or "figurine")
+    unique_id = uuid.uuid4().hex[:10]
+    filename = f"{clean_base}-{unique_id}.glb"
+    chemin_relatif = f"{clean_folder}/{filename}"
+
+    try:
+        client = get_r2_client()
+        client.put_object(
+            Bucket=settings.R2_BUCKET_NAME,
+            Key=chemin_relatif,
+            Body=raw_bytes,
+            ContentType="model/gltf-binary",
+            CacheControl="public, max-age=31536000, immutable",
+        )
+    except (BotoCoreError, ClientError) as exc:
+        logger.exception("Erreur lors de l'upload .glb vers Cloudflare R2 (%s)", chemin_relatif)
+        raise RuntimeError(f"Échec de l'envoi du modèle 3D vers Cloudflare R2 : {exc}") from exc
+
+    public_base = (getattr(settings, "R2_PUBLIC_URL", "") or "").strip().rstrip("/")
+    if not public_base:
+        raise RuntimeError("R2_PUBLIC_URL n'est pas défini dans l'environnement (.env).")
+
+    return {
+        "url": f"{public_base}/{chemin_relatif}",
+        "chemin_relatif": chemin_relatif,
+        "filename": filename,
+        "taille_octets": len(raw_bytes),
+        "storage_mode": "r2",
+    }
+
+
+def extract_custom_glb_r2_key(url: str) -> str | None:
+    """Extrait la clé R2 d'un modèle .glb personnalisé si l'URL pointe vers R2."""
+    clean = (url or "").strip()
+    if not clean or is_protected_default_glb(clean):
+        return None
+
+    public_base = (getattr(settings, "R2_PUBLIC_URL", "") or "").strip().rstrip("/")
+    if public_base and clean.startswith(f"{public_base}/"):
+        rel = clean[len(public_base) + 1 :].split("?", 1)[0].lstrip("/")
+        if rel.endswith(".glb") and rel.startswith("models/"):
+            return rel
+    return None
+
+
+def delete_custom_glb_url(url: str) -> bool:
+    """
+    Supprime obligatoirement un modèle 3D personnalisé (.glb) de Cloudflare R2 (ou ancien fichier local /media/models/).
+    Refuse catégoriquement toute suppression des 10 modèles par défaut protégés (/models/...).
+    """
+    clean = (url or "").strip()
+    if not clean or is_protected_default_glb(clean):
+        return False
+
+    deleted = False
+    r2_key = extract_custom_glb_r2_key(clean)
+    if r2_key and is_r2_configured():
+        try:
+            client = get_r2_client()
+            client.delete_object(Bucket=settings.R2_BUCKET_NAME, Key=r2_key)
+            deleted = True
+            logger.info("Modèle 3D personnalisé supprimé de Cloudflare R2 : %s", r2_key)
+        except (BotoCoreError, ClientError) as exc:
+            logger.warning("Impossible de supprimer le .glb R2 '%s' : %s", r2_key, exc)
+
+    # Nettoyage d'éventuels anciens fichiers locaux /media/models/...
+    if "/media/models/" in clean:
+        try:
+            filename = clean.split("/media/models/", 1)[1].split("?", 1)[0].lstrip("/")
+            if filename.endswith(".glb"):
+                media_models = (Path(settings.MEDIA_ROOT) / "models").resolve()
+                target = (media_models / filename).resolve()
+                if target.is_relative_to(media_models) and target.is_file():
+                    target.unlink(missing_ok=True)
+                    deleted = True
+                    logger.info("Ancien modèle 3D local supprimé : %s", target)
+        except OSError as exc:
+            logger.warning("Impossible de supprimer l'ancien .glb local '%s' : %s", clean, exc)
 
     return deleted

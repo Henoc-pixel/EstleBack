@@ -143,11 +143,16 @@ CORS_ALLOW_HEADERS = [
     "origin",
     "user-agent",
     "x-csrftoken",
+    "x-csrf-token",
     "x-requested-with",
     "x-session-key",
+    "idempotency-key",
+    "x-turnstile-token",
 ]
 
-# En-têtes de sécurité HTTP
+# En-têtes de sécurité HTTP & plafonds anti-DoS
+DATA_UPLOAD_MAX_MEMORY_SIZE = 32 * 1024 * 1024  # 32 Mo max (images & GLB 3D)
+FILE_UPLOAD_MAX_MEMORY_SIZE = 32 * 1024 * 1024
 SECURE_BROWSER_XSS_FILTER = True
 X_FRAME_OPTIONS = "DENY"
 SECURE_CONTENT_TYPE_NOSNIFF = True
@@ -161,3 +166,29 @@ if not DEBUG:
     SECURE_HSTS_SECONDS = 31536000
     SECURE_HSTS_INCLUDE_SUBDOMAINS = True
     SECURE_HSTS_PRELOAD = True
+
+# WhiteNoise (service statique performant en production si installé)
+try:
+    import whitenoise  # noqa: F401
+
+    if "whitenoise.middleware.WhiteNoiseMiddleware" not in MIDDLEWARE:
+        MIDDLEWARE.insert(1, "whitenoise.middleware.WhiteNoiseMiddleware")
+    STATIC_ROOT = BASE_DIR / "staticfiles"
+except ImportError:
+    STATIC_ROOT = BASE_DIR / "staticfiles"
+
+# Supervision d'erreurs Sentry (activée automatiquement si SENTRY_DSN est défini)
+SENTRY_DSN = os.getenv("SENTRY_DSN", "").strip()
+SENTRY_ENVIRONMENT = os.getenv("SENTRY_ENVIRONMENT", "development" if DEBUG else "production").strip()
+if SENTRY_DSN:
+    try:
+        import sentry_sdk
+
+        sentry_sdk.init(
+            dsn=SENTRY_DSN,
+            environment=SENTRY_ENVIRONMENT,
+            traces_sample_rate=0.15,
+        )
+    except ImportError:
+        pass
+

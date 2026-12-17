@@ -153,6 +153,9 @@ class OrderCreateSchema(BaseModel):
     payment_reference: str = ""
     promo_code: str = ""
     notes: str = ""
+    cgv_accepted: bool = True
+    cgv_version: str = Field(default="2026.1", max_length=32)
+    idempotency_key: str = Field(default="", max_length=120)
     items: List[OrderItemCreateSchema]
 
 
@@ -198,6 +201,9 @@ class OrderOutSchema(BaseModel):
     subtotal_fcfa: int
     shipping_fee_fcfa: int
     total_fcfa: int
+    carrier_name: str = ""
+    tracking_number: str = ""
+    tracking_url: str = ""
     notes: str
     delivered_at: Optional[datetime] = None
     created_at: datetime
@@ -320,6 +326,9 @@ class AdminCollectionWriteSchema(BaseModel):
 class AdminOrderStatusPatchSchema(BaseModel):
     status: str
     payment_status: Optional[str] = None
+    carrier_name: Optional[str] = None
+    tracking_number: Optional[str] = None
+    tracking_url: Optional[str] = None
 
 
 class AdminSiteContentPatchSchema(BaseModel):
@@ -448,6 +457,7 @@ class LookOutSchema(BaseModel):
     title: str
     season: str
     silhouette_image: str
+    back_silhouette_image: str = ""
     styling_notes: str
     coordinates: str
     display_order: int
@@ -471,6 +481,7 @@ class AdminLookWriteSchema(BaseModel):
     title: str
     season: str = "AW26 • ABIDJAN STUDIO"
     silhouette_image: str
+    back_silhouette_image: str = ""
     styling_notes: str = ""
     coordinates: str = "5.3599° N • 4.0083° W"
     display_order: int = 0
@@ -596,6 +607,11 @@ class CompanySettingsOutSchema(BaseModel):
     instagram_url: str
     tiktok_handle: str
     tiktok_url: str
+    shipping_free_threshold_fcfa: int = 180000
+    shipping_abidjan_center_fcfa: int = 2000
+    shipping_abidjan_periphery_fcfa: int = 3000
+    shipping_interior_fcfa: int = 5000
+    shipping_periphery_communes: str = "yopougon,abobo,bingerville,anyama,grand-bassam,songon"
     updated_at: datetime
 
 
@@ -617,6 +633,14 @@ class CompanySettingsWriteSchema(BaseModel):
     instagram_url: str = Field("", max_length=300)
     tiktok_handle: str = Field("", max_length=80)
     tiktok_url: str = Field("", max_length=300)
+    shipping_free_threshold_fcfa: int = Field(180000, ge=0)
+    shipping_abidjan_center_fcfa: int = Field(2000, ge=0)
+    shipping_abidjan_periphery_fcfa: int = Field(3000, ge=0)
+    shipping_interior_fcfa: int = Field(5000, ge=0)
+    shipping_periphery_communes: str = Field(
+        "yopougon,abobo,bingerville,anyama,grand-bassam,songon",
+        max_length=400,
+    )
 
 
 class SizeGuideOutSchema(BaseModel):
@@ -746,6 +770,11 @@ class HeroFigurinePublicSchema(BaseModel):
     key: str
     source_type: str
     source_slug: Optional[str] = None
+    collection_id: Optional[str] = None
+    slot_index: int = 0
+    row_index: int = 0
+    side: str = "left"
+    is_default_model: bool = True
     badge: str
     title: str
     subtitle: str
@@ -801,6 +830,93 @@ class MediaListOutSchema(BaseModel):
     page_size: int
     folders: List[MediaFolderOutSchema]
     r2_status: MediaStatusOutSchema
+
+
+# --- CAMPAGNES ÉDITORIALES (LOOKBOOK LUXE) ---
+class EditorialShotPieceSchema(BaseModel):
+    id: str
+    role: str
+    name: str
+    price_fcfa: int = 0
+    product_slug: Optional[str] = None
+    image: str = ""
+
+
+class EditorialShotOutSchema(BaseModel):
+    id: str
+    image_url: str
+    layout_variant: str = "PORTRAIT"
+    plate_code: str = "PLANCHE 01"
+    title: str = ""
+    caption: str = ""
+    display_order: int = 1
+    look_id: Optional[str] = None
+    look_code: Optional[str] = None
+    look_title: Optional[str] = None
+    look_collection_slug: Optional[str] = None
+    look_pieces: List[EditorialShotPieceSchema] = []
+
+
+class EditorialShotWriteSchema(BaseModel):
+    image_url: str = Field(..., min_length=1, max_length=500)
+    layout_variant: str = Field("PORTRAIT", max_length=24)
+    plate_code: str = Field("PLANCHE 01", max_length=40)
+    title: str = Field("", max_length=160)
+    caption: str = ""
+    look_id: Optional[str] = None
+    display_order: int = Field(1, ge=0)
+
+
+class EditorialCampaignOutSchema(BaseModel):
+    id: str
+    collection_id: Optional[str] = None
+    collection_name: Optional[str] = None
+    collection_slug: Optional[str] = None
+    code: str
+    title: str
+    slug: str
+    season: str
+    subtitle: str
+    manifesto: str
+    editorial_quote: str
+    cover_image: str
+    video_url: str
+    location: str
+    photographer: str
+    art_director: str
+    stylist: str
+    models_cast: str
+    accent_color: str
+    display_order: int
+    is_featured: bool
+    is_active: bool
+    created_at: datetime
+    updated_at: datetime
+    shots: List[EditorialShotOutSchema] = []
+
+
+class EditorialCampaignWriteSchema(BaseModel):
+    collection_id: Optional[str] = None
+    code: str = Field("CAMPAGNE 01", min_length=1, max_length=60)
+    title: str = Field(..., min_length=2, max_length=160)
+    slug: str = Field("", max_length=160)
+    season: str = Field("AUTOMNE — HIVER 2026", max_length=100)
+    subtitle: str = Field("", max_length=255)
+    manifesto: str = ""
+    editorial_quote: str = Field("", max_length=255)
+    cover_image: str = Field(..., min_length=1, max_length=500)
+    video_url: str = Field("", max_length=500)
+    location: str = Field("ABIDJAN, CÔTE D'IVOIRE", max_length=160)
+    photographer: str = Field("Atelier Visuel ETSLE", max_length=140)
+    art_director: str = Field("Direction Artistique ETSLE", max_length=140)
+    stylist: str = Field("Maison ETSLE", max_length=140)
+    models_cast: str = Field("", max_length=255)
+    accent_color: str = Field("#9A8253", max_length=20)
+    display_order: int = Field(1, ge=0)
+    is_featured: bool = False
+    is_active: bool = True
+    shots: List[EditorialShotWriteSchema] = []
+
 
 
 

@@ -1,0 +1,17 @@
+venv
+.venv
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+.git
+.gitignore
+.env
+.env.*
+db.sqlite3
+staticfiles
+media
+*.log
+.pytest_cache
+.DS_Store
+Thumbs.db
