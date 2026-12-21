@@ -61,6 +61,26 @@ class CollectionSchema(BaseModel):
     look_count: int = 0
 
 
+class ProductSubCategorySchema(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UidField
+    universe: str
+    name: str
+    slug: str
+    display_order: int = 0
+    is_active: bool = True
+    product_count: int = 0
+
+
+class AdminSubCategoryWriteSchema(BaseModel):
+    universe: str = "CLOTHING"
+    name: str = Field(..., min_length=2, max_length=120)
+    slug: Optional[str] = None
+    display_order: int = Field(default=0, ge=0, le=999)
+    is_active: bool = True
+
+
 class ProductSchema(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -69,6 +89,10 @@ class ProductSchema(BaseModel):
     collection_name: str
     collection_slug: str
     category: str
+    product_universe: str = "CLOTHING"
+    subcategory_id: Optional[str] = None
+    subcategory_name: Optional[str] = None
+    subcategory_slug: Optional[str] = None
     name: str
     slug: str
     sku: str
@@ -281,6 +305,7 @@ class AdminVariantInputSchema(BaseModel):
 class AdminProductWriteSchema(BaseModel):
     collection_id: str
     category: Optional[str] = None
+    subcategory_id: Optional[str] = None
     name: str
     slug: Optional[str] = None
     sku: Optional[str] = None

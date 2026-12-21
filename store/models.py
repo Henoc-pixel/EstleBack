@@ -64,6 +64,42 @@ class Collection(models.Model):
         return f"{self.code} : {self.name}"
 
 
+class ProductSubCategory(models.Model):
+    """
+    Sous-catégorie administrable par univers produit :
+    - CLOTHING (Vêtements : Hoodies, T-Shirts, Vestes, Pantalons...)
+    - FOOTWEAR (Chaussures : Boots, Sneakers, High-Tops, Plateformes...)
+    - ACCESSORIES (Accessoires : Sacs, Bijoux, Casquettes, Ceintures...)
+    """
+
+    class UniverseChoices(models.TextChoices):
+        CLOTHING = "CLOTHING", "Vêtements"
+        FOOTWEAR = "FOOTWEAR", "Footwear"
+        ACCESSORIES = "ACCESSORIES", "Accessoires"
+
+    uid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
+    universe = models.CharField(
+        max_length=20,
+        choices=UniverseChoices.choices,
+        default=UniverseChoices.CLOTHING,
+        db_index=True,
+    )
+    name = models.CharField(max_length=120, db_index=True)
+    slug = models.SlugField(max_length=140, db_index=True)
+    display_order = models.PositiveSmallIntegerField(default=0, db_index=True)
+    is_active = models.BooleanField(default=True, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        verbose_name = "Sous-catégorie Produit"
+        verbose_name_plural = "Sous-catégories Produits"
+        ordering = ["universe", "display_order", "name"]
+        unique_together = ("universe", "slug")
+
+    def __str__(self):
+        return f"[{self.universe}] {self.name}"
+
+
 class Product(models.Model):
     uid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
     class CategoryChoices(models.TextChoices):
@@ -81,6 +117,14 @@ class Product(models.Model):
     category = models.CharField(
         max_length=80,
         default=CategoryChoices.STREETWEAR,
+        db_index=True,
+    )
+    subcategory = models.ForeignKey(
+        ProductSubCategory,
+        related_name="products",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
         db_index=True,
     )
     name = models.CharField(max_length=200, db_index=True)

@@ -53,10 +53,14 @@ class Command(BaseCommand):
         else:
             self.stdout.write("[LOCAL] Supervision Sentry : SENTRY_DSN non défini (alertes logs locaux uniquement)")
 
-        # 5. Paiements & Debug
-        wave_sec = bool((os.getenv("WAVE_WEBHOOK_SECRET") or "").strip())
-        cinet_key = bool((os.getenv("CINETPAY_API_KEY") or "").strip())
+        # 5. Paiements (Jèko unique) & Debug
+        jeko_live = bool(
+            (os.getenv("JEKO_API_KEY") or "").strip()
+            and (os.getenv("JEKO_API_KEY_ID") or "").strip()
+            and (os.getenv("JEKO_STORE_ID") or "").strip()
+        )
+        jeko_wh = bool((os.getenv("JEKO_WEBHOOK_SECRET") or "").strip())
         self.stdout.write(
             f"[INFO] Mode Django : {'DEV (DEBUG=True)' if settings.DEBUG else 'PRODUCTION (DEBUG=False)'} | "
-            f"Wave Webhook={'PROD' if wave_sec else 'SANDBOX'} | CinetPay={'PROD' if cinet_key else 'SANDBOX'}"
+            f"Jèko API={'PROD' if jeko_live else 'SANDBOX'} | Jèko Webhook={'SIGNÉ' if jeko_wh else 'NON CONFIGURÉ'}"
         )

@@ -72,43 +72,52 @@ class Command(BaseCommand):
         for entry in cms_entries:
             SiteContent.objects.update_or_create(key=entry["key"], defaults=entry)
 
-        # 3. Moyens de paiement Côte d'Ivoire (PaymentMethodConfig)
+        # 3. Moyens de paiement unifiés via Jèko (Mobile Money CI + Cartes Visa/Mastercard Internationales)
         payment_configs = [
             {
                 "code": "WAVE",
-                "name": "Wave Côte d'Ivoire",
-                "description": "Paiement mobile instantané via l'application Wave CI (+225).",
-                "instructions": "Confirmation immédiate sans frais supplémentaires à la validation.",
-                "badge_label": "Actif • Instantané 0% frais",
+                "name": "Wave Côte d'Ivoire (via Jèko)",
+                "description": "Paiement mobile instantané via l'application Wave CI (+225), sécurisé par Jèko.",
+                "instructions": "Redirection sécurisée vers Wave via Jèko avec confirmation automatique.",
+                "badge_label": "Actif • Jèko Instantané",
                 "is_active": True,
                 "display_order": 1,
             },
             {
                 "code": "ORANGE_MONEY",
-                "name": "Orange Money Côte d'Ivoire",
-                "description": "Règlement sécurisé par Orange Money CI (#144# ou application Max it).",
-                "instructions": "Code marchand ESTLE Abidjan validé instantanément.",
-                "badge_label": "Actif • Sécurisé #144#",
+                "name": "Orange Money CI (via Jèko)",
+                "description": "Règlement sécurisé par Orange Money Côte d'Ivoire via Jèko.",
+                "instructions": "Validation rapide Orange Money via Jèko Checkout.",
+                "badge_label": "Actif • Jèko Mobile Money",
                 "is_active": True,
                 "display_order": 2,
             },
             {
                 "code": "MTN_MOMO",
-                "name": "MTN Mobile Money (MoMo)",
-                "description": "Passerelle MTN MoMo Côte d'Ivoire en cours d'intégration finale.",
-                "instructions": "Passerelle bientôt disponible.",
-                "badge_label": "Bientôt disponible",
-                "is_active": False,
+                "name": "MTN Mobile Money (via Jèko)",
+                "description": "Paiement MTN MoMo Côte d'Ivoire sécurisé par Jèko.",
+                "instructions": "Validation USSD / mobile MTN MoMo avec confirmation webhook Jèko.",
+                "badge_label": "Actif • Jèko Mobile Money",
+                "is_active": True,
                 "display_order": 3,
             },
             {
-                "code": "CARD",
-                "name": "Carte Bancaire (Visa / Mastercard)",
-                "description": "Paiement international 3D-Secure par carte bancaire.",
-                "instructions": "Module bancaire international bientôt disponible.",
-                "badge_label": "Bientôt disponible",
-                "is_active": False,
+                "code": "MOOV_MONEY",
+                "name": "Moov Money CI (via Jèko)",
+                "description": "Paiement Moov Money Côte d'Ivoire sécurisé par Jèko.",
+                "instructions": "Validation Moov Money avec confirmation webhook Jèko.",
+                "badge_label": "Actif • Jèko Mobile Money",
+                "is_active": True,
                 "display_order": 4,
+            },
+            {
+                "code": "CARD",
+                "name": "Carte Bancaire Internationale (Visa / Mastercard)",
+                "description": "Paiement 3D-Secure mondial (Europe, Amérique, Afrique) — débit, crédit ou prépayée via Jèko.",
+                "instructions": "Accepte les cartes Visa & Mastercard internationales 3D-Secure via Jèko.",
+                "badge_label": "Actif • Monde entier 3DS",
+                "is_active": True,
+                "display_order": 5,
             },
         ]
         for pm in payment_configs:

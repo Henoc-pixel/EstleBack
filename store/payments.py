@@ -1,8 +1,12 @@
 """
-Passerelles de paiement réelles Côte d'Ivoire (Wave CI Business API & CinetPay).
-Prêt pour la production : dès que WAVE_API_KEY ou CINETPAY_API_KEY/CINETPAY_SITE_ID
+Passerelle de paiement unique ETSLE : Jèko Partner API (https://api.jeko.africa).
+Couvre :
+- Côte d'Ivoire / UEMOA : Wave, Orange Money, MTN MoMo, Moov Money, Djamo, QR PI-SPI
+- International (Europe, USA, Canada, Monde) : Cartes Visa / Mastercard (3D Secure)
+
+Prêt pour la production : dès que JEKO_API_KEY, JEKO_API_KEY_ID et JEKO_STORE_ID
 sont renseignés dans backestle/.env, la session réelle est initialisée automatiquement.
-Sans clés en dev, le mode manuel/sandbox reste 100% opérationnel sans jamais bloquer la commande.
+Sans clés en dev local, le mode SANDBOX reste 100 % opérationnel sans bloquer la commande.
 """
 
 import hashlib
@@ -14,11 +18,28 @@ import urllib.request
 from typing import Dict, Optional
 
 
-FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:3000").rstrip("/")
-WAVE_API_KEY = os.getenv("WAVE_API_KEY", "").strip()
-WAVE_WEBHOOK_SECRET = os.getenv("WAVE_WEBHOOK_SECRET", "").strip()
-CINETPAY_API_KEY = os.getenv("CINETPAY_API_KEY", "").strip()
-CINETPAY_SITE_ID = os.getenv("CINETPAY_SITE_ID", "").strip()
+# Correspondance codes ETSLE -> paymentMethod officiel Jèko Partner API
+JEKO_METHOD_MAP = {
+    "WAVE": "wave",
+    "ORANGE_MONEY": "orange",
+    "MTN_MOMO": "mtn",
+    "MOOV_MONEY": "moov",
+    "DJAMO": "djamo",
+    "CARD": "jeko",
+    "JEKO": "jeko",
+}
+
+
+def _env(name: str, default: str = "") -> str:
+    return (os.getenv(name, default) or default).strip()
+
+
+def is_jeko_configured() -> bool:
+    return bool(
+        _env("JEKO_API_KEY")
+        and _env("JEKO_API_KEY_ID")
+        and _env("JEKO_STORE_ID")
+    )
 
 
 def init_payment_session(
@@ -31,142 +52,117 @@ def init_payment_session(
     customer_phone: str,
 ) -> Dict[str, Optional[str]]:
     """
+    Initialise une demande de paiement Jèko via POST /partner_api/payment_requests.
     Retourne { "gateway_ref": str, "checkout_url": str, "mode": "LIVE" | "SANDBOX" }.
     """
-    method = (payment_method or "").upper()
-    success_url = f"{FRONTEND_URL}/order-confirmation/{order_number}?payment=success"
-    error_url = f"{FRONTEND_URL}/order-confirmation/{order_number}?payment=pending"
+    method = (payment_method or "").upper().strip()
+    frontend_url = _env("FRONTEND_URL", "http://localhost:3000").rstrip("/")
+    success_url = f"{frontend_url}/order-confirmation/{order_number}?payment=success"
+    error_url = f"{frontend_url}/order-confirmation/{order_number}?payment=pending"
 
-    # 1. WAVE CI BUSINESS API (https://api.wave.com/v1/checkout/sessions)
-    if method == "WAVE" and WAVE_API_KEY:
+    api_key = _env("JEKO_API_KEY")
+    api_key_id = _env("JEKO_API_KEY_ID")
+    store_id = _env("JEKO_STORE_ID")
+    base_url = _env("JEKO_API_BASE_URL", "https://api.jeko.africa").rstrip("/")
+
+    # Paiement à la livraison (aucun appel passerelle en ligne)
+    if method in ("COD", "CASH_ON_DELIVERY"):
+        return {
+            "gateway_ref": f"ETSLE-COD-{order_number}",
+            "checkout_url": "",
+            "mode": "SANDBOX",
+        }
+
+    if api_key and api_key_id and store_id:
+        jeko_method = JEKO_METHOD_MAP.get(method, "jeko")
+        amount_cents = max(100, int(amount_fcfa) * 100)
+
         payload = json.dumps(
             {
-                "amount": str(int(amount_fcfa)),
+                "storeId": store_id,
+                "amountCents": amount_cents,
                 "currency": "XOF",
-                "client_reference": order_number,
-                "success_url": success_url,
-                "error_url": error_url,
+                "reference": order_number,
+                "paymentDetails": {
+                    "type": "redirect",
+                    "data": {
+                        "paymentMethod": jeko_method,
+                        "successUrl": success_url,
+                        "errorUrl": error_url,
+                    },
+                },
             }
         ).encode("utf-8")
+
         req = urllib.request.Request(
-            "https://api.wave.com/v1/checkout/sessions",
+            f"{base_url}/partner_api/payment_requests",
             data=payload,
             headers={
-                "Authorization": f"Bearer {WAVE_API_KEY}",
+                "X-API-KEY": api_key,
+                "X-API-KEY-ID": api_key_id,
                 "Content-Type": "application/json",
+                "Accept": "application/json",
             },
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=12) as resp:
+            with urllib.request.urlopen(req, timeout=15) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-                return {
-                    "gateway_ref": data.get("id", ""),
-                    "checkout_url": data.get("wave_launch_url", ""),
-                    "mode": "LIVE",
-                }
-        except Exception:
-            pass
-
-    # 2. CINETPAY CI (Orange Money, MTN MoMo, Moov, Carte Bancaire)
-    if method in ("ORANGE_MONEY", "MTN_MOMO", "CARD", "CINETPAY") and CINETPAY_API_KEY and CINETPAY_SITE_ID:
-        payload = json.dumps(
-            {
-                "apikey": CINETPAY_API_KEY,
-                "site_id": CINETPAY_SITE_ID,
-                "transaction_id": order_number,
-                "amount": int(amount_fcfa),
-                "currency": "XOF",
-                "description": f"Commande ETSLE {order_number}",
-                "customer_name": customer_name,
-                "customer_email": customer_email,
-                "customer_phone_number": customer_phone,
-                "return_url": success_url,
-                "notify_url": f"{os.getenv('BACKEND_PUBLIC_URL', 'http://127.0.0.1:8000').rstrip('/')}/api/v1/payments/webhook/cinetpay",
-                "channels": "ALL",
-            }
-        ).encode("utf-8")
-        req = urllib.request.Request(
-            "https://api-checkout.cinetpay.com/v2/payment",
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=12) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                pay_data = data.get("data") or {}
-                if pay_data.get("payment_url"):
+                redirect_url = (
+                    data.get("redirectUrl")
+                    or data.get("redirect_url")
+                    or data.get("url")
+                    or ""
+                )
+                gateway_ref = str(data.get("id") or data.get("reference") or order_number)
+                if redirect_url:
                     return {
-                        "gateway_ref": pay_data.get("payment_token", order_number),
-                        "checkout_url": pay_data.get("payment_url", ""),
+                        "gateway_ref": gateway_ref,
+                        "checkout_url": redirect_url,
                         "mode": "LIVE",
                     }
-        except Exception:
+        except (urllib.error.URLError, urllib.error.HTTPError, ValueError, TimeoutError):
             pass
 
-    # Fallback fluide sans clé API (validation par référence Mobile Money)
+    # Fallback fluide en développement local (sans clés Jèko configurées)
     return {
-        "gateway_ref": f"ETSLE-SANDBOX-{order_number}",
+        "gateway_ref": f"ETSLE-JEKO-SANDBOX-{order_number}",
         "checkout_url": "",
         "mode": "SANDBOX",
     }
 
 
-def verify_wave_signature(raw_body: bytes, signature_header: str) -> bool:
-    """Vérifie la signature HMAC-SHA256 Wave-Signature en production."""
-    if not WAVE_WEBHOOK_SECRET:
+def verify_jeko_signature(raw_body: bytes, signature_header: str) -> bool:
+    """
+    Vérifie la signature HMAC-SHA256 transmise dans l'en-tête `Jeko-Signature`.
+    En production (DEBUG=False), rejette systématiquement tout webhook non signé
+    ou si JEKO_WEBHOOK_SECRET n'est pas configuré.
+    """
+    secret = _env("JEKO_WEBHOOK_SECRET")
+    if not secret:
         from django.conf import settings
-        # En production (DEBUG=False), rejeter tout webhook non signé
+
         return bool(getattr(settings, "DEBUG", False))
-    if not signature_header:
+
+    sig = (signature_header or "").strip()
+    if not sig:
         return False
-    parts = dict(
-        item.split("=", 1) for item in signature_header.split(",") if "=" in item
-    )
-    timestamp = parts.get("t", "")
-    v1 = parts.get("v1", "")
-    if not timestamp or not v1:
+
+    # Supporter le format hex brut ou préfixé (ex: "sha256=<hex>" ou "v1=<hex>")
+    if sig.lower().startswith("sha256="):
+        sig = sig.split("=", 1)[1].strip()
+    elif "," in sig and "v1=" in sig:
+        parts = dict(
+            item.strip().split("=", 1) for item in sig.split(",") if "=" in item
+        )
+        sig = parts.get("v1", "").strip()
+
+    if not sig:
         return False
-    signed_payload = f"{timestamp}{raw_body.decode('utf-8')}".encode("utf-8")
+
     expected = hmac.new(
-        WAVE_WEBHOOK_SECRET.encode("utf-8"), signed_payload, hashlib.sha256
+        secret.encode("utf-8"),
+        raw_body,
+        hashlib.sha256,
     ).hexdigest()
-    return hmac.compare_digest(expected, v1)
-
-
-def verify_cinetpay_transaction(tx_id: str, expected_amount_fcfa: int) -> bool:
-    """
-    Vérifie serveur-à-serveur auprès de l'API officielle CinetPay v2 qu'une transaction
-    a réellement été payée (status == ACCEPTED) et pour le montant exact attendu.
-    Empêche toute falsification de webhook POST /payments/webhook/cinetpay.
-    """
-    if not tx_id:
-        return False
-    if not (CINETPAY_API_KEY and CINETPAY_SITE_ID):
-        from django.conf import settings
-        # En production (DEBUG=False), rejeter tout webhook CinetPay non vérifiable
-        return bool(getattr(settings, "DEBUG", False))
-
-    payload = json.dumps(
-        {
-            "apikey": CINETPAY_API_KEY,
-            "site_id": CINETPAY_SITE_ID,
-            "transaction_id": tx_id,
-        }
-    ).encode("utf-8")
-    req = urllib.request.Request(
-        "https://api-checkout.cinetpay.com/v2/payment/check",
-        data=payload,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            tx_data = data.get("data") or {}
-            status = str(tx_data.get("status") or "").upper()
-            paid_amount = int(float(tx_data.get("amount") or 0))
-            return status == "ACCEPTED" and paid_amount >= int(expected_amount_fcfa)
-    except Exception:
-        return False
+    return hmac.compare_digest(expected.lower(), sig.lower())

@@ -8,6 +8,7 @@ from .models import (
     PaymentMethodConfig,
     Product,
     ProductImage,
+    ProductSubCategory,
     ProductVariant,
     SiteContent,
     Look,
@@ -42,6 +43,14 @@ class MediaAdmin(admin.ModelAdmin):
 @admin.register(Collection)
 class CollectionAdmin(admin.ModelAdmin):
     list_display = ("code", "name", "slug", "showcase_index", "is_featured")
+    prepopulated_fields = {"slug": ("name",)}
+
+
+@admin.register(ProductSubCategory)
+class ProductSubCategoryAdmin(admin.ModelAdmin):
+    list_display = ("universe", "name", "slug", "display_order", "is_active")
+    list_filter = ("universe", "is_active")
+    search_fields = ("name", "slug")
     prepopulated_fields = {"slug": ("name",)}
 
 

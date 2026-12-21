@@ -52,6 +52,7 @@ from .models import (
     Product,
     ProductImage,
     ProductReview,
+    ProductSubCategory,
     ProductVariant,
     PromoCode,
     ReturnRequest,
@@ -63,7 +64,7 @@ from .models import (
     Look,
     LookPiece,
 )
-from .payments import init_payment_session, verify_cinetpay_transaction, verify_wave_signature
+from .payments import init_payment_session, verify_jeko_signature
 from .pdf_invoice import generate_order_invoice_pdf
 from .r2_storage import (
     DEFAULT_HERO_GLB_SLOTS,
@@ -86,6 +87,7 @@ from .schemas import (
     AdminReturnPatchSchema,
     AdminReviewModerateSchema,
     AdminSiteContentPatchSchema,
+    AdminSubCategoryWriteSchema,
     AdminVariantStockPatchSchema,
     BrandNewsOutSchema,
     BrandNewsWriteSchema,
@@ -119,6 +121,7 @@ from .schemas import (
     PaymentMethodConfigSchema,
     ProductReviewsSummarySchema,
     ProductSchema,
+    ProductSubCategorySchema,
     PromoCodeOutSchema,
     PromoCodeWriteSchema,
     PromoValidateInSchema,
@@ -181,6 +184,15 @@ def _collection_category_key(col: Collection) -> str:
     return slug_low.upper() if slug_low else "STREETWEAR"
 
 
+def _product_universe_for_category(category: str) -> str:
+    cat = (category or "").strip().upper()
+    if cat == "FOOTWEAR":
+        return ProductSubCategory.UniverseChoices.FOOTWEAR
+    if cat == "ACCESSORIES":
+        return ProductSubCategory.UniverseChoices.ACCESSORIES
+    return ProductSubCategory.UniverseChoices.CLOTHING
+
+
 async def _serialize_product(
     p: Product,
     rating_map: Optional[Dict[int, Tuple[float, int]]] = None,
@@ -227,12 +239,23 @@ async def _serialize_product(
         for img in images
     ]
 
+    sub_obj = None
+    if p.subcategory_id:
+        if "subcategory" in getattr(p, "_state", object()).fields_cache:
+            sub_obj = p.subcategory
+        else:
+            sub_obj = await ProductSubCategory.objects.filter(id=p.subcategory_id).afirst()
+
     return {
         "id": str(p.uid),
         "collection_id": str(p.collection.uid),
         "collection_name": p.collection.name,
         "collection_slug": p.collection.slug,
         "category": p.category,
+        "product_universe": _product_universe_for_category(p.category),
+        "subcategory_id": str(sub_obj.uid) if sub_obj else None,
+        "subcategory_name": sub_obj.name if sub_obj else None,
+        "subcategory_slug": sub_obj.slug if sub_obj else None,
         "name": p.name,
         "slug": p.slug,
         "sku": p.sku,
@@ -442,11 +465,48 @@ def _calculate_shipping_fcfa(zone_type: str, city: str, commune: str, subtotal: 
 # 1. CATALOGUE PUBLIC (PRODUITS & COLLECTIONS) — 100% ASYNC
 # ============================================================================
 
+@router.get("/subcategories", response=List[ProductSubCategorySchema])
+async def list_public_subcategories(
+    request,
+    universe: Optional[str] = None,
+    limit: int = Query(100, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+):
+    start, end = _clamp_pagination(limit, offset)
+    qs = ProductSubCategory.objects.filter(is_active=True)
+    if universe and universe.upper() != "ALL":
+        qs = qs.filter(universe=universe.upper())
+    items = [s async for s in qs.order_by("universe", "display_order", "name")[start:end]]
+    counts: Dict[int, int] = {}
+    if items:
+        sub_ids = [s.id for s in items]
+        async for row in (
+            Product.objects.filter(is_active=True, subcategory_id__in=sub_ids)
+            .values("subcategory_id")
+            .annotate(cnt=Count("id"))
+        ):
+            counts[row["subcategory_id"]] = row["cnt"]
+    return [
+        {
+            "id": str(s.uid),
+            "universe": s.universe,
+            "name": s.name,
+            "slug": s.slug,
+            "display_order": s.display_order,
+            "is_active": s.is_active,
+            "product_count": counts.get(s.id, 0),
+        }
+        for s in items
+    ]
+
+
 @router.get("/products", response=List[ProductSchema])
 async def list_products(
     request,
     category: Optional[str] = None,
     collection_slug: Optional[str] = None,
+    universe: Optional[str] = None,
+    subcategory_slug: Optional[str] = None,
     size: Optional[str] = None,
     color: Optional[str] = None,
     min_price: Optional[int] = None,
@@ -457,12 +517,26 @@ async def list_products(
     offset: int = Query(0, ge=0),
 ):
     start, end = _clamp_pagination(limit, offset)
-    qs = Product.objects.filter(is_active=True).select_related("collection").prefetch_related("images__media", "variants")
+    qs = (
+        Product.objects.filter(is_active=True)
+        .select_related("collection", "subcategory")
+        .prefetch_related("images__media", "variants")
+    )
 
     if category and category.upper() != "ALL":
         qs = qs.filter(Q(category__iexact=category) | Q(collection__slug__iexact=category))
     if collection_slug and collection_slug.lower() != "all":
         qs = qs.filter(collection__slug=collection_slug)
+    if universe and universe.upper() != "ALL":
+        u = universe.upper()
+        if u == "FOOTWEAR":
+            qs = qs.filter(category__iexact="FOOTWEAR")
+        elif u == "ACCESSORIES":
+            qs = qs.filter(category__iexact="ACCESSORIES")
+        elif u == "CLOTHING":
+            qs = qs.exclude(category__iexact="FOOTWEAR").exclude(category__iexact="ACCESSORIES")
+    if subcategory_slug and subcategory_slug.lower() != "all":
+        qs = qs.filter(subcategory__slug__iexact=subcategory_slug)
     if min_price is not None:
         qs = qs.filter(price_fcfa__gte=min_price)
     if max_price is not None:
@@ -494,7 +568,7 @@ async def list_products(
 async def get_product(request, slug: str):
     try:
         p = await (
-            Product.objects.select_related("collection")
+            Product.objects.select_related("collection", "subcategory")
             .prefetch_related("images__media", "variants")
             .aget(slug=slug, is_active=True)
         )
@@ -837,7 +911,7 @@ def _execute_atomic_order(
             notes=data.notes,
         )
 
-        # Initialisation passerelle Wave / CinetPay (LIVE si clés configurées, sinon SANDBOX)
+        # Initialisation passerelle unique Jèko (LIVE si clés configurées, sinon SANDBOX)
         gw = init_payment_session(
             payment_method=pm.code,
             order_number=order.order_number,
@@ -1068,6 +1142,142 @@ async def _resolve_product_image_input(
     return None, raw_url
 
 
+@router.get("/v-ctrl-x9k/subcategories", response=List[ProductSubCategorySchema], auth=AsyncAdminAuthBearer())
+async def admin_list_subcategories(
+    request,
+    universe: Optional[str] = None,
+    limit: int = Query(100, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+):
+    require_permission(request.auth, "products.manage")
+    start, end = _clamp_pagination(limit, offset)
+    qs = ProductSubCategory.objects.all()
+    if universe and universe.upper() != "ALL":
+        qs = qs.filter(universe=universe.upper())
+    items = [s async for s in qs.order_by("universe", "display_order", "name")[start:end]]
+    counts: Dict[int, int] = {}
+    if items:
+        sub_ids = [s.id for s in items]
+        async for row in (
+            Product.objects.filter(subcategory_id__in=sub_ids)
+            .values("subcategory_id")
+            .annotate(cnt=Count("id"))
+        ):
+            counts[row["subcategory_id"]] = row["cnt"]
+    return [
+        {
+            "id": str(s.uid),
+            "universe": s.universe,
+            "name": s.name,
+            "slug": s.slug,
+            "display_order": s.display_order,
+            "is_active": s.is_active,
+            "product_count": counts.get(s.id, 0),
+        }
+        for s in items
+    ]
+
+
+@router.post("/v-ctrl-x9k/subcategories", response={201: ProductSubCategorySchema}, auth=AsyncAdminAuthBearer())
+async def admin_create_subcategory(request, data: AdminSubCategoryWriteSchema):
+    require_permission(request.auth, "products.manage")
+    universe = (data.universe or "CLOTHING").strip().upper()
+    if universe not in ("CLOTHING", "FOOTWEAR", "ACCESSORIES"):
+        raise HttpError(400, "Univers produit invalide (CLOTHING, FOOTWEAR ou ACCESSORIES).")
+    clean_name = data.name.strip()
+    base_slug = slugify(data.slug or clean_name) or f"cat-{uuid.uuid4().hex[:6]}"
+    slug = base_slug
+    if await ProductSubCategory.objects.filter(universe=universe, slug=slug).aexists():
+        slug = f"{base_slug}-{uuid.uuid4().hex[:4]}"
+    obj = await ProductSubCategory.objects.acreate(
+        universe=universe,
+        name=clean_name,
+        slug=slug,
+        display_order=data.display_order,
+        is_active=data.is_active,
+    )
+    await record_audit(
+        request.auth,
+        "SUBCATEGORY_CREATED",
+        "ProductSubCategory",
+        str(obj.uid),
+        f"Sous-catégorie [{obj.universe}] {obj.name} créée",
+    )
+    return 201, {
+        "id": str(obj.uid),
+        "universe": obj.universe,
+        "name": obj.name,
+        "slug": obj.slug,
+        "display_order": obj.display_order,
+        "is_active": obj.is_active,
+        "product_count": 0,
+    }
+
+
+@router.put("/v-ctrl-x9k/subcategories/{sub_id}", response=ProductSubCategorySchema, auth=AsyncAdminAuthBearer())
+async def admin_update_subcategory(request, sub_id: str, data: AdminSubCategoryWriteSchema):
+    require_permission(request.auth, "products.manage")
+    sub_uid = parse_uuid(sub_id, "Sous-catégorie introuvable.")
+    obj = await ProductSubCategory.objects.filter(uid=sub_uid).afirst()
+    if not obj:
+        raise HttpError(404, "Sous-catégorie introuvable.")
+    universe = (data.universe or obj.universe).strip().upper()
+    if universe not in ("CLOTHING", "FOOTWEAR", "ACCESSORIES"):
+        raise HttpError(400, "Univers produit invalide.")
+    clean_name = data.name.strip()
+    new_slug = slugify(data.slug or clean_name) or obj.slug
+    if (
+        await ProductSubCategory.objects.filter(universe=universe, slug=new_slug)
+        .exclude(id=obj.id)
+        .aexists()
+    ):
+        new_slug = f"{new_slug}-{uuid.uuid4().hex[:4]}"
+    obj.universe = universe
+    obj.name = clean_name
+    obj.slug = new_slug
+    obj.display_order = data.display_order
+    obj.is_active = data.is_active
+    await obj.asave()
+    await record_audit(
+        request.auth,
+        "SUBCATEGORY_UPDATED",
+        "ProductSubCategory",
+        str(obj.uid),
+        f"Sous-catégorie [{obj.universe}] {obj.name} mise à jour",
+    )
+    cnt = await Product.objects.filter(subcategory_id=obj.id).acount()
+    return {
+        "id": str(obj.uid),
+        "universe": obj.universe,
+        "name": obj.name,
+        "slug": obj.slug,
+        "display_order": obj.display_order,
+        "is_active": obj.is_active,
+        "product_count": cnt,
+    }
+
+
+@router.delete("/v-ctrl-x9k/subcategories/{sub_id}", auth=AsyncAdminAuthBearer())
+async def admin_delete_subcategory(request, sub_id: str):
+    require_permission(request.auth, "products.manage")
+    sub_uid = parse_uuid(sub_id, "Sous-catégorie introuvable.")
+    obj = await ProductSubCategory.objects.filter(uid=sub_uid).afirst()
+    if not obj:
+        raise HttpError(404, "Sous-catégorie introuvable.")
+    detached = await Product.objects.filter(subcategory_id=obj.id).acount()
+    sub_label = f"[{obj.universe}] {obj.name}"
+    sub_uid_str = str(obj.uid)
+    await obj.adelete()
+    await record_audit(
+        request.auth,
+        "SUBCATEGORY_DELETED",
+        "ProductSubCategory",
+        sub_uid_str,
+        f"Sous-catégorie {sub_label} supprimée ({detached} produit(s) détaché(s))",
+    )
+    return {"deleted": True, "detached_products": detached}
+
+
 @router.post("/v-ctrl-x9k/products", response={201: ProductSchema}, auth=AsyncAdminAuthBearer())
 async def admin_create_product(request, data: AdminProductWriteSchema):
     require_permission(request.auth, "products.manage")
@@ -1076,6 +1286,17 @@ async def admin_create_product(request, data: AdminProductWriteSchema):
     if not col:
         raise HttpError(400, "Collection introuvable.")
 
+    category_key = _collection_category_key(col)
+    expected_universe = _product_universe_for_category(category_key)
+    sub_obj = None
+    if data.subcategory_id:
+        sub_uid = parse_uuid(data.subcategory_id, "Sous-catégorie introuvable.")
+        sub_obj = await ProductSubCategory.objects.filter(uid=sub_uid).afirst()
+        if not sub_obj:
+            raise HttpError(400, "Sous-catégorie introuvable.")
+        if sub_obj.universe != expected_universe:
+            raise HttpError(400, "La sous-catégorie ne correspond pas à l'univers du produit.")
+
     slug = data.slug or slugify(data.name)
     if await Product.objects.filter(slug=slug).aexists():
         slug = f"{slug}-{uuid.uuid4().hex[:4]}"
@@ -1083,7 +1304,8 @@ async def admin_create_product(request, data: AdminProductWriteSchema):
     sku = data.sku or f"ETSLE-{uuid.uuid4().hex[:6].upper()}"
     p = await Product.objects.acreate(
         collection=col,
-        category=_collection_category_key(col),
+        category=category_key,
+        subcategory=sub_obj,
         name=data.name,
         slug=slug,
         sku=sku,
@@ -1125,17 +1347,24 @@ async def admin_create_product(request, data: AdminProductWriteSchema):
                 sku_variant=f"{sku}-{v.size}-{uuid.uuid4().hex[:3].upper()}",
             )
     else:
-        for sz in ["S", "M", "L", "XL"]:
+        default_sizes = (
+            ["UNIQUE"]
+            if category_key == "ACCESSORIES"
+            else ["EU 40", "EU 41", "EU 42", "EU 43", "EU 44"]
+            if category_key == "FOOTWEAR"
+            else ["S", "M", "L", "XL"]
+        )
+        for sz in default_sizes:
             await ProductVariant.objects.acreate(
                 product=p,
                 size=sz,
                 color_name="Obsidian Black",
                 color_hex="#080808",
                 stock=8,
-                sku_variant=f"{sku}-{sz}",
+                sku_variant=f"{sku}-{sz.replace(' ', '')}",
             )
 
-    p_full = await Product.objects.select_related("collection").aget(id=p.id)
+    p_full = await Product.objects.select_related("collection", "subcategory").aget(id=p.id)
     return 201, await _serialize_product(p_full)
 
 
@@ -1153,8 +1382,20 @@ async def admin_update_product(request, product_id: str, data: AdminProductWrite
     if not col:
         raise HttpError(400, "Collection introuvable.")
 
+    category_key = _collection_category_key(col)
+    expected_universe = _product_universe_for_category(category_key)
+    sub_obj = None
+    if data.subcategory_id:
+        sub_uid = parse_uuid(data.subcategory_id, "Sous-catégorie introuvable.")
+        sub_obj = await ProductSubCategory.objects.filter(uid=sub_uid).afirst()
+        if not sub_obj:
+            raise HttpError(400, "Sous-catégorie introuvable.")
+        if sub_obj.universe != expected_universe:
+            raise HttpError(400, "La sous-catégorie ne correspond pas à l'univers du produit.")
+
     p.collection = col
-    p.category = _collection_category_key(col)
+    p.category = category_key
+    p.subcategory = sub_obj
     p.name = data.name
     p.price_fcfa = data.price_fcfa
     p.compare_at_price_fcfa = data.compare_at_price_fcfa
@@ -1197,7 +1438,7 @@ async def admin_update_product(request, product_id: str, data: AdminProductWrite
                 sku_variant=f"{p.sku}-{v.size}-{uuid.uuid4().hex[:3].upper()}",
             )
 
-    p_full = await Product.objects.select_related("collection").aget(id=p.id)
+    p_full = await Product.objects.select_related("collection", "subcategory").aget(id=p.id)
     return await _serialize_product(p_full)
 
 
@@ -2918,55 +3159,84 @@ async def admin_upload_model(
     }
 
 
-# --- WEBHOOKS PAIEMENTS RÉELS WAVE CI & CINETPAY ---
-@router.post("/payments/webhook/wave")
-async def wave_payment_webhook(request):
+# --- WEBHOOK PAIEMENT UNIQUE JÈKO (https://api.jeko.africa) ---
+@router.post("/payments/webhook/jeko")
+async def jeko_payment_webhook(request):
     import json as _json
 
     raw = request.body
-    sig = request.headers.get("Wave-Signature", "")
-    if not verify_wave_signature(raw, sig):
-        raise HttpError(401, "Signature Wave invalide.")
+    sig = (
+        request.headers.get("Jeko-Signature")
+        or request.headers.get("X-Jeko-Signature")
+        or ""
+    )
+    if not verify_jeko_signature(raw, sig):
+        raise HttpError(401, "Signature Jèko invalide.")
 
     try:
         payload = _json.loads(raw.decode("utf-8"))
     except Exception:
         raise HttpError(400, "Payload JSON invalide.")
 
-    data = payload.get("data") or {}
-    order_number = data.get("client_reference") or ""
-    payment_status = (data.get("payment_status") or "").lower()
-    if order_number and payment_status in ("succeeded", "complete", "completed"):
+    event_name = (
+        request.headers.get("Jeko-Event")
+        or payload.get("event")
+        or payload.get("type")
+        or ""
+    ).lower()
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+
+    order_number = str(
+        data.get("reference")
+        or payload.get("reference")
+        or data.get("clientReference")
+        or ""
+    ).strip()
+    status_val = str(
+        data.get("status")
+        or payload.get("status")
+        or data.get("paymentStatus")
+        or ""
+    ).lower().strip()
+
+    if order_number:
         order = await Order.objects.filter(order_number=order_number).afirst()
         if order:
-            order.payment_status = Order.PaymentStatusChoices.PAID
-            if order.status == Order.StatusChoices.PENDING:
-                order.status = Order.StatusChoices.CONFIRMED
-            await order.asave(update_fields=["payment_status", "status"])
-    return {"received": True}
+            # Idempotence : une commande déjà payée ne peut jamais être rétrogradée
+            if order.payment_status == Order.PaymentStatusChoices.PAID:
+                return {"received": True}
 
+            # Vérification stricte de la devise et du montant si présents dans le payload Jèko
+            raw_currency = str(data.get("currency") or payload.get("currency") or "").upper().strip()
+            if raw_currency and raw_currency != "XOF":
+                raise HttpError(400, "Devise Jèko incohérente.")
 
-@router.post("/payments/webhook/cinetpay")
-async def cinetpay_payment_webhook(request):
-    import json as _json
+            raw_amount_cents = data.get("amountCents")
+            if raw_amount_cents is None:
+                raw_amount_cents = payload.get("amountCents")
+            if raw_amount_cents is not None:
+                try:
+                    paid_cents = int(raw_amount_cents)
+                except (ValueError, TypeError):
+                    raise HttpError(400, "Montant Jèko invalide.")
+                if paid_cents < int(order.total_fcfa) * 100:
+                    raise HttpError(400, "Montant Jèko inférieur au total de la commande.")
 
-    try:
-        payload = _json.loads(request.body.decode("utf-8"))
-    except Exception:
-        payload = dict(request.POST)
+            is_success = status_val in ("success", "succeeded", "completed", "paid", "complete") or (
+                event_name.endswith(".succeeded") or event_name.endswith(".completed")
+            )
+            is_failed = status_val in ("failed", "cancelled", "canceled", "expired", "rejected") or (
+                event_name.endswith(".failed") or event_name.endswith(".cancelled")
+            )
+            if is_success:
+                order.payment_status = Order.PaymentStatusChoices.PAID
+                if order.status == Order.StatusChoices.PENDING:
+                    order.status = Order.StatusChoices.CONFIRMED
+                await order.asave(update_fields=["payment_status", "status"])
+            elif is_failed and order.payment_status == Order.PaymentStatusChoices.PENDING:
+                order.payment_status = Order.PaymentStatusChoices.FAILED
+                await order.asave(update_fields=["payment_status"])
 
-    tx_id = str(payload.get("cpm_trans_id") or payload.get("transaction_id") or "").strip()
-    status_code = str(payload.get("cpm_result") or payload.get("status") or "").strip()
-    if tx_id and status_code in ("00", "ACCEPTED", "PAID"):
-        order = await Order.objects.filter(order_number=tx_id).afirst()
-        if order:
-            verified = await sync_to_async(verify_cinetpay_transaction)(tx_id, order.total_fcfa)
-            if not verified:
-                raise HttpError(401, "Vérification CinetPay échouée.")
-            order.payment_status = Order.PaymentStatusChoices.PAID
-            if order.status == Order.StatusChoices.PENDING:
-                order.status = Order.StatusChoices.CONFIRMED
-            await order.asave(update_fields=["payment_status", "status"])
     return {"received": True}
 
 

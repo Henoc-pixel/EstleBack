@@ -269,3 +269,220 @@ class StoreCoreFeaturesTestCase(TestCase):
         self.variant.refresh_from_db()
         self.assertEqual(ord_obj.status, Order.StatusChoices.CANCELLED)
         self.assertEqual(self.variant.stock, 12)  # Stock restauré !
+
+    def test_jeko_payment_session_and_webhook_hmac(self):
+        import hashlib
+        import hmac
+        import json
+        import os
+        from unittest.mock import MagicMock, patch
+        from store.payments import init_payment_session, verify_jeko_signature
+
+        # 1. Sans clés -> fallback SANDBOX propre
+        with patch.dict(
+            os.environ,
+            {"JEKO_API_KEY": "", "JEKO_API_KEY_ID": "", "JEKO_STORE_ID": ""},
+            clear=False,
+        ):
+            res_sbx = init_payment_session(
+                payment_method="WAVE",
+                order_number="ETSLE-JEKO-001",
+                amount_fcfa=50000,
+                customer_name="Aya Kouassi",
+                customer_email="client@etsle.ci",
+                customer_phone="+2250700000000",
+            )
+            self.assertEqual(res_sbx["mode"], "SANDBOX")
+            self.assertEqual(res_sbx["checkout_url"], "")
+
+        # 2. Avec clés -> appel POST https://api.jeko.africa/partner_api/payment_requests
+        mock_resp = MagicMock()
+        mock_resp.read.return_value = json.dumps(
+            {
+                "id": "jeko-pr-999",
+                "redirectUrl": "https://pay.jeko.africa/checkout/jeko-pr-999",
+            }
+        ).encode("utf-8")
+        mock_resp.__enter__.return_value = mock_resp
+
+        with patch.dict(
+            os.environ,
+            {
+                "JEKO_API_KEY": "test_secret_key",
+                "JEKO_API_KEY_ID": "test_key_id",
+                "JEKO_STORE_ID": "59ae202a-f583-4a15-970f-9e99bd1e0baa",
+                "JEKO_WEBHOOK_SECRET": "whsec_jeko_super_secret",
+            },
+            clear=False,
+        ):
+            with patch("urllib.request.urlopen", return_value=mock_resp) as mock_open:
+                res_live = init_payment_session(
+                    payment_method="WAVE",
+                    order_number="ETSLE-JEKO-002",
+                    amount_fcfa=50000,
+                    customer_name="Aya Kouassi",
+                    customer_email="client@etsle.ci",
+                    customer_phone="+2250700000000",
+                )
+                self.assertEqual(res_live["mode"], "LIVE")
+                self.assertEqual(
+                    res_live["checkout_url"],
+                    "https://pay.jeko.africa/checkout/jeko-pr-999",
+                )
+                req_obj = mock_open.call_args[0][0]
+                self.assertEqual(
+                    req_obj.full_url,
+                    "https://api.jeko.africa/partner_api/payment_requests",
+                )
+                self.assertEqual(req_obj.get_header("X-api-key"), "test_secret_key")
+                self.assertEqual(req_obj.get_header("X-api-key-id"), "test_key_id")
+                sent = json.loads(req_obj.data.decode("utf-8"))
+                self.assertEqual(sent["amountCents"], 5000000)
+                self.assertEqual(sent["currency"], "XOF")
+                self.assertEqual(sent["paymentDetails"]["data"]["paymentMethod"], "wave")
+
+            # 3. Webhook Jèko : rejet signature invalide (401) puis validation HMAC-SHA256 (200)
+            order = Order.objects.create(
+                order_number="ETSLE-JEKO-WH-01",
+                user=self.customer,
+                email=self.customer.email,
+                full_name="Aya Kouassi",
+                phone="+2250700000000",
+                city="Abidjan",
+                commune="Cocody",
+                address_details="Riviera Golf",
+                subtotal_fcfa=50000,
+                shipping_fee_fcfa=2000,
+                total_fcfa=52000,
+                status=Order.StatusChoices.PENDING,
+                payment_status=Order.PaymentStatusChoices.PENDING,
+            )
+            body_bytes = json.dumps(
+                {
+                    "event": "payment_request.succeeded",
+                    "data": {"reference": order.order_number, "status": "succeeded"},
+                }
+            ).encode("utf-8")
+            good_sig = hmac.new(
+                b"whsec_jeko_super_secret", body_bytes, hashlib.sha256
+            ).hexdigest()
+
+            self.assertTrue(verify_jeko_signature(body_bytes, good_sig))
+            self.assertFalse(verify_jeko_signature(body_bytes, "bad_signature"))
+
+            bad_resp = self.client.post(
+                "/api/v1/payments/webhook/jeko",
+                data=body_bytes,
+                content_type="application/json",
+                HTTP_JEKO_SIGNATURE="invalid_sig",
+            )
+            self.assertEqual(bad_resp.status_code, 401)
+
+            # 3b. Rejet si amountCents falsifié inférieur au total commande (400)
+            underpaid_bytes = json.dumps(
+                {
+                    "event": "payment_request.succeeded",
+                    "data": {
+                        "reference": order.order_number,
+                        "status": "succeeded",
+                        "currency": "XOF",
+                        "amountCents": 10000,  # 100 FCFA au lieu de 52 000 FCFA
+                    },
+                }
+            ).encode("utf-8")
+            underpaid_sig = hmac.new(
+                b"whsec_jeko_super_secret", underpaid_bytes, hashlib.sha256
+            ).hexdigest()
+            underpaid_resp = self.client.post(
+                "/api/v1/payments/webhook/jeko",
+                data=underpaid_bytes,
+                content_type="application/json",
+                HTTP_JEKO_SIGNATURE=underpaid_sig,
+                HTTP_JEKO_EVENT="payment_request.succeeded",
+            )
+            self.assertEqual(underpaid_resp.status_code, 400)
+
+            ok_resp = self.client.post(
+                "/api/v1/payments/webhook/jeko",
+                data=body_bytes,
+                content_type="application/json",
+                HTTP_JEKO_SIGNATURE=good_sig,
+                HTTP_JEKO_EVENT="payment_request.succeeded",
+            )
+            self.assertEqual(ok_resp.status_code, 200)
+            order.refresh_from_db()
+            self.assertEqual(order.payment_status, Order.PaymentStatusChoices.PAID)
+            self.assertEqual(order.status, Order.StatusChoices.CONFIRMED)
+
+            # 3c. Idempotence : un événement failed tardif ne rétrograde jamais une commande déjà PAID
+            late_fail_bytes = json.dumps(
+                {
+                    "event": "payment_request.failed",
+                    "data": {"reference": order.order_number, "status": "failed"},
+                }
+            ).encode("utf-8")
+            late_fail_sig = hmac.new(
+                b"whsec_jeko_super_secret", late_fail_bytes, hashlib.sha256
+            ).hexdigest()
+            replay_resp = self.client.post(
+                "/api/v1/payments/webhook/jeko",
+                data=late_fail_bytes,
+                content_type="application/json",
+                HTTP_JEKO_SIGNATURE=late_fail_sig,
+                HTTP_JEKO_EVENT="payment_request.failed",
+            )
+            self.assertEqual(replay_resp.status_code, 200)
+            order.refresh_from_db()
+            self.assertEqual(order.payment_status, Order.PaymentStatusChoices.PAID)
+
+    def test_product_subcategories_crud_rbac_and_set_null_safety(self):
+        import json
+
+        # 1. Non-admin / client bloqué (401/403) sur création sous-catégorie
+        unauth = self.client.post(
+            "/api/v1/v-ctrl-x9k/subcategories",
+            data=json.dumps({"universe": "FOOTWEAR", "name": "Boots Combat"}),
+            content_type="application/json",
+        )
+        self.assertIn(unauth.status_code, (401, 403))
+
+        cust_resp = self.client.post(
+            "/api/v1/v-ctrl-x9k/subcategories",
+            data=json.dumps({"universe": "FOOTWEAR", "name": "Boots Combat"}),
+            content_type="application/json",
+            **self.customer_headers,
+        )
+        self.assertIn(cust_resp.status_code, (401, 403))
+
+        # 2. Admin crée une sous-catégorie CLOTHING et y rattache le produit
+        created = self.client.post(
+            "/api/v1/v-ctrl-x9k/subcategories",
+            data=json.dumps({"universe": "CLOTHING", "name": "Hoodies Lourds", "display_order": 1}),
+            content_type="application/json",
+            **self.admin_headers,
+        )
+        self.assertEqual(created.status_code, 201)
+        sub_data = created.json()
+        self.assertEqual(sub_data["universe"], "CLOTHING")
+        self.assertEqual(sub_data["slug"], "hoodies-lourds")
+
+        from store.models import ProductSubCategory
+        sub_obj = ProductSubCategory.objects.get(uid=sub_data["id"])
+        self.product.subcategory = sub_obj
+        self.product.save(update_fields=["subcategory"])
+
+        # 3. Filtrage public par subcategory_slug
+        pub = self.client.get("/api/v1/products?subcategory_slug=hoodies-lourds")
+        self.assertEqual(pub.status_code, 200)
+        self.assertEqual(len(pub.json()), 1)
+        self.assertEqual(pub.json()[0]["subcategory_name"], "Hoodies Lourds")
+
+        # 4. Suppression sous-catégorie -> produit intact (SET_NULL), detached_products == 1
+        del_resp = self.client.delete(
+            f"/api/v1/v-ctrl-x9k/subcategories/{sub_data['id']}",
+            **self.admin_headers,
+        )
+        self.assertEqual(del_resp.status_code, 200)
+        self.assertEqual(del_resp.json()["detached_products"], 1)
+        self.product.refresh_from_db()
+        self.assertIsNone(self.product.subcategory_id)

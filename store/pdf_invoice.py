@@ -182,7 +182,7 @@ def generate_order_invoice_pdf(
     c.text(
         42,
         PAGE_H - 104,
-        f"{company.get('contact_email') or 'conciergerie@estle.ci'}  |  {company.get('phone_display') or '+225 07 00 00 00 00'}",
+        f"{company.get('contact_email') or 'conciergerie@etsle.ci'}  |  {company.get('phone_display') or '+225 07 00 00 00 00'}",
         size=8.5,
         r=0.82,
         g=0.81,
