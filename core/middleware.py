@@ -8,6 +8,7 @@
 - En-têtes HTTP de sécurité modernes (nosniff, DENY, CSP api, Cache-Control: no-store sur auth/admin).
 """
 
+import ipaddress
 import logging
 import os
 import threading
@@ -91,10 +92,23 @@ _rate_buckets: dict[str, deque[float]] = {}
 _last_cleanup = 0.0
 
 
-def _get_client_ip(request) -> str:
-    remote = (request.META.get("REMOTE_ADDR") or "unknown").strip()
+def _is_trusted_proxy(remote: str) -> bool:
     trusted_proxies = getattr(settings, "TRUSTED_PROXY_IPS", {"127.0.0.1", "::1"})
     if remote in trusted_proxies:
+        return True
+    if getattr(settings, "TRUST_DOCKER_PROXY", True):
+        try:
+            ip_obj = ipaddress.ip_address(remote)
+            if ip_obj.is_private or ip_obj.is_loopback:
+                return True
+        except ValueError:
+            return False
+    return False
+
+
+def _get_client_ip(request) -> str:
+    remote = (request.META.get("REMOTE_ADDR") or "unknown").strip()
+    if _is_trusted_proxy(remote):
         cf_ip = (request.META.get("HTTP_CF_CONNECTING_IP") or "").strip()
         if cf_ip:
             return cf_ip[:64]

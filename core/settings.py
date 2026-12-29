@@ -28,6 +28,8 @@ TRUSTED_PROXY_IPS = {
     for ip in os.getenv("TRUSTED_PROXY_IPS", "127.0.0.1,::1").split(",")
     if ip.strip()
 }
+# En Docker / Coolify / reverse-proxy local, les requêtes arrivent via la passerelle privée Docker (172.x / 10.x)
+TRUST_DOCKER_PROXY = os.getenv("TRUST_DOCKER_PROXY", "True").lower() in ("true", "1", "yes")
 
 # Application definition
 INSTALLED_APPS = [
@@ -115,6 +117,28 @@ else:
         }
     }
 
+# Cache distribué Redis (partagé entre tous les workers Uvicorn/Gunicorn en production)
+_REDIS_URL = os.getenv("REDIS_URL", "").strip()
+if _REDIS_URL:
+    CACHES = {
+        "default": {
+            "BACKEND": "django.core.cache.backends.redis.RedisCache",
+            "LOCATION": _REDIS_URL,
+            "KEY_PREFIX": "etsle",
+            "OPTIONS": {
+                "socket_connect_timeout": 2,
+                "socket_timeout": 2,
+            },
+        }
+    }
+else:
+    CACHES = {
+        "default": {
+            "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+            "LOCATION": "etsle-local-cache",
+        }
+    }
+
 # Validation des mots de passe
 AUTH_PASSWORD_VALIDATORS = [
     {"NAME": "django.contrib.auth.password_validation.UserAttributeSimilarityValidator"},
@@ -190,6 +214,7 @@ CSRF_TRUSTED_ORIGINS = [
 
 if not DEBUG:
     SECURE_SSL_REDIRECT = True
+    SECURE_REDIRECT_EXEMPT = [r"^api/v1/health$"]
     SESSION_COOKIE_SECURE = True
     CSRF_COOKIE_SECURE = True
     SECURE_HSTS_SECONDS = 31536000

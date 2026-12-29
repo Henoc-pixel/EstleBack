@@ -327,7 +327,7 @@ class Order(models.Model):
         on_delete=models.SET_NULL,
         related_name="orders",
     )
-    email = models.EmailField()
+    email = models.EmailField(db_index=True)
     full_name = models.CharField(max_length=150)
     phone = models.CharField(max_length=40)
     delivery_zone_type = models.CharField(max_length=20, default="ABIDJAN")  # ABIDJAN / INTERIEUR
@@ -339,12 +339,13 @@ class Order(models.Model):
     longitude = models.FloatField(null=True, blank=True)
     payment_method = models.CharField(max_length=30, default="WAVE")
     payment_reference = models.CharField(max_length=120, blank=True)
-    payment_gateway_ref = models.CharField(max_length=160, blank=True)
+    payment_gateway_ref = models.CharField(max_length=160, blank=True, db_index=True)
     payment_checkout_url = models.URLField(max_length=600, blank=True)
     payment_status = models.CharField(
         max_length=20,
         choices=PaymentStatusChoices.choices,
         default=PaymentStatusChoices.PAID,
+        db_index=True,
     )
     status = models.CharField(
         max_length=20,
@@ -352,7 +353,7 @@ class Order(models.Model):
         default=StatusChoices.CONFIRMED,
         db_index=True,
     )
-    promo_code = models.CharField(max_length=40, blank=True)
+    promo_code = models.CharField(max_length=40, blank=True, db_index=True)
     discount_fcfa = models.PositiveIntegerField(default=0)
     subtotal_fcfa = models.PositiveIntegerField(default=0)
     shipping_fee_fcfa = models.PositiveIntegerField(default=2000)
@@ -373,6 +374,9 @@ class Order(models.Model):
         verbose_name = "Commande ETSLE"
         verbose_name_plural = "Commandes ETSLE"
         ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["status", "payment_status", "created_at"], name="order_status_pay_created_idx"),
+        ]
 
     def save(self, *args, **kwargs):
         if not self.order_number:
@@ -692,7 +696,7 @@ class StockAlert(models.Model):
         db_index=True,
     )
     size = models.CharField(max_length=20, blank=True)
-    email = models.EmailField()
+    email = models.EmailField(db_index=True)
     phone = models.CharField(max_length=40, blank=True)
     notified = models.BooleanField(default=False, db_index=True)
     created_at = models.DateTimeField(auto_now_add=True)

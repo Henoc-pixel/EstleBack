@@ -676,7 +676,7 @@ async def get_collection_detail(request, slug: str):
     raw_products = [
         p
         async for p in Product.objects.filter(collection_id=c.id, is_active=True)
-        .select_related("collection")
+        .select_related("collection", "subcategory")
         .prefetch_related("images__media", "variants")
     ]
     prod_rating_map = await _get_rating_stats_map([p.id for p in raw_products])
@@ -1194,7 +1194,7 @@ async def admin_list_products(
     products = [
         p
         async for p in Product.objects.filter()
-        .select_related("collection")
+        .select_related("collection", "subcategory")
         .prefetch_related("images__media", "variants")
         .order_by("-created_at")[start:end]
     ]
@@ -1957,7 +1957,12 @@ async def admin_list_orders(
         raise HttpError(403, "Permission 'orders.view' requise.")
     start, end = _clamp_pagination(limit, offset)
     out = []
-    async for o in Order.objects.filter().order_by("-created_at")[start:end]:
+    async for o in (
+        Order.objects.filter()
+        .select_related("user")
+        .prefetch_related("items__product", "items__variant")
+        .order_by("-created_at")[start:end]
+    ):
         out.append(await _serialize_order(o))
     return out
 
@@ -3180,14 +3185,15 @@ async def get_my_wishlist(
     items = [
         w
         async for w in WishlistItem.objects.filter(user_id=request.auth.id)
-        .select_related("product", "product__collection")
-        .prefetch_related("product__images", "product__variants")
+        .select_related("product", "product__collection", "product__subcategory")
+        .prefetch_related("product__images__media", "product__variants")
         .order_by("-created_at")[start:end]
     ]
+    active_products = [w.product for w in items if w.product and w.product.is_active]
+    rating_map = await _get_rating_stats_map([p.id for p in active_products])
     out = []
-    for w in items:
-        if w.product and w.product.is_active:
-            out.append(await _serialize_product(w.product))
+    for p in active_products:
+        out.append(await _serialize_product(p, rating_map=rating_map))
     return out
 
 
