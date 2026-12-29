@@ -55,7 +55,9 @@ BLOCKED_BOT_PREFIXES = (
     "/api/v1/auth/admin",
 )
 
+_CUSTOM_ADMIN_PATH = "/" + os.getenv("DJANGO_ADMIN_PATH", "vault-estle-x9k").strip("/")
 PRIVATE_STUDIO_PREFIXES = (
+    _CUSTOM_ADMIN_PATH,
     "/vault-estle-x9k",
     "/api/v1/v-ctrl-x9k",
     "/api/v1/auth/v-ctrl-x9k",
@@ -90,10 +92,16 @@ _last_cleanup = 0.0
 
 
 def _get_client_ip(request) -> str:
-    xff = (request.META.get("HTTP_X_FORWARDED_FOR") or "").strip()
-    if xff:
-        return xff.split(",")[0].strip()[:64]
-    return (request.META.get("REMOTE_ADDR") or "unknown")[:64]
+    remote = (request.META.get("REMOTE_ADDR") or "unknown").strip()
+    trusted_proxies = getattr(settings, "TRUSTED_PROXY_IPS", {"127.0.0.1", "::1"})
+    if remote in trusted_proxies:
+        cf_ip = (request.META.get("HTTP_CF_CONNECTING_IP") or "").strip()
+        if cf_ip:
+            return cf_ip[:64]
+        xff = (request.META.get("HTTP_X_FORWARDED_FOR") or "").strip()
+        if xff:
+            return xff.split(",")[0].strip()[:64]
+    return remote[:64]
 
 
 def _check_rate_bucket(bucket_key: str, max_requests: int, window_sec: float) -> bool:
@@ -230,10 +238,23 @@ class EstleSecurityShieldMiddleware:
                 response["X-Robots-Tag"] = "noindex, nofollow, noarchive"
                 break
 
+        is_sensitive = False
         for prefix in SENSITIVE_NOSTORE_PREFIXES:
             if path.startswith(prefix):
                 response["Cache-Control"] = "no-store, no-cache, must-revalidate, private"
                 response["Pragma"] = "no-cache"
+                is_sensitive = True
                 break
+
+        # Cache HTTP court + stale-while-revalidate sur les GET catalogue publics (fluidité instantanée)
+        if (
+            is_api
+            and not is_sensitive
+            and request.method == "GET"
+            and response.status_code == 200
+            and "Cache-Control" not in response
+            and not request.META.get("HTTP_AUTHORIZATION")
+        ):
+            response["Cache-Control"] = "public, max-age=30, stale-while-revalidate=120"
 
         return response

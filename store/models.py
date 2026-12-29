@@ -545,10 +545,20 @@ class PromoCode(models.Model):
     )
     discount_value = models.PositiveIntegerField(default=10)
     min_order_fcfa = models.PositiveIntegerField(default=0)
-    max_uses = models.PositiveIntegerField(default=0)  # 0 = illimité
+    max_uses = models.PositiveIntegerField(default=0)  # 0 = illimité globalement
+    max_uses_per_customer = models.PositiveIntegerField(
+        default=0,
+        help_text="Nombre max d'utilisations par client (0 = illimité, 1 = usage unique par client).",
+    )
     uses_count = models.PositiveIntegerField(default=0)
     expires_at = models.DateTimeField(null=True, blank=True)
     is_active = models.BooleanField(default=True, db_index=True)
+    assigned_users = models.ManyToManyField(
+        settings.AUTH_USER_MODEL,
+        blank=True,
+        related_name="assigned_promo_codes",
+        help_text="Si renseigné, ce code promo est strictement réservé aux clients sélectionnés.",
+    )
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -586,8 +596,10 @@ class WishlistItem(models.Model):
 
 class ReturnRequest(models.Model):
     uid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
+
     class TypeChoices(models.TextChoices):
         EXCHANGE = "EXCHANGE", "Échange de taille / pièce"
+        COUPON = "COUPON", "Retour contre Coupon Avoir"
         REFUND = "REFUND", "Retour & Remboursement"
 
     class StatusChoices(models.TextChoices):
@@ -596,12 +608,47 @@ class ReturnRequest(models.Model):
         REJECTED = "REJECTED", "Refusée"
         COMPLETED = "COMPLETED", "Terminée"
 
+    class CashoutStatusChoices(models.TextChoices):
+        NONE = "NONE", "Aucune demande"
+        REQUESTED = "REQUESTED", "Demande de retrait en attente"
+        APPROVED = "APPROVED", "Retrait validé (en cours de transfert)"
+        TRANSFERRED = "TRANSFERRED", "Montant transféré"
+        REJECTED = "REJECTED", "Demande refusée (coupon réactivé)"
+
     order = models.ForeignKey(
         Order,
         related_name="return_requests",
         on_delete=models.CASCADE,
         db_index=True,
     )
+    order_item = models.ForeignKey(
+        OrderItem,
+        null=True,
+        blank=True,
+        related_name="return_requests",
+        on_delete=models.SET_NULL,
+    )
+    quantity = models.PositiveIntegerField(default=1)
+    item_label = models.CharField(max_length=220, blank=True)
+    refund_amount_fcfa = models.PositiveIntegerField(default=0)
+    issued_coupon_code = models.CharField(max_length=40, blank=True, db_index=True)
+    coupon_issued_at = models.DateTimeField(null=True, blank=True)
+    item_received_in_premises = models.BooleanField(default=False, db_index=True)
+    item_received_at = models.DateTimeField(null=True, blank=True)
+    item_received_by = models.CharField(max_length=150, blank=True, default="")
+    cashout_status = models.CharField(
+        max_length=20,
+        choices=CashoutStatusChoices.choices,
+        default=CashoutStatusChoices.NONE,
+        db_index=True,
+    )
+    cashout_method = models.CharField(max_length=40, blank=True, default="")
+    cashout_account_name = models.CharField(max_length=150, blank=True, default="")
+    cashout_account_details = models.CharField(max_length=200, blank=True, default="")
+    cashout_requested_at = models.DateTimeField(null=True, blank=True)
+    cashout_processed_at = models.DateTimeField(null=True, blank=True)
+    cashout_transfer_reference = models.CharField(max_length=120, blank=True, default="")
+    cashout_admin_note = models.CharField(max_length=255, blank=True, default="")
     user = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         null=True,
@@ -830,6 +877,11 @@ class CompanySettings(models.Model):
     instagram_url = models.CharField(max_length=300, default="", blank=True)
     tiktok_handle = models.CharField(max_length=80, default="@etsle.official", blank=True)
     tiktok_url = models.CharField(max_length=300, default="", blank=True)
+    facebook_url = models.CharField(max_length=300, default="", blank=True)
+    x_url = models.CharField(max_length=300, default="", blank=True)
+    youtube_url = models.CharField(max_length=300, default="", blank=True)
+    snapchat_url = models.CharField(max_length=300, default="", blank=True)
+    linkedin_url = models.CharField(max_length=300, default="", blank=True)
     shipping_free_threshold_fcfa = models.PositiveIntegerField(
         default=180000,
         help_text="Seuil (en FCFA) à partir duquel la livraison Abidjan est offerte (0 = désactivé).",
@@ -846,11 +898,39 @@ class CompanySettings(models.Model):
         default=5000,
         help_text="Tarif livraison Intérieur du pays / Expédition nationale.",
     )
+    shipping_international_fcfa = models.PositiveIntegerField(
+        default=25000,
+        help_text="Tarif livraison Internationale (Europe, Amérique, Afrique hors CI — DHL / Chronopost).",
+    )
+    shipping_international_free_threshold_fcfa = models.PositiveIntegerField(
+        default=350000,
+        help_text="Seuil (en FCFA) à partir duquel la livraison Internationale est offerte (0 = désactivé).",
+    )
+    return_window_days = models.PositiveSmallIntegerField(
+        default=14,
+        help_text="Délai (en jours) après livraison pendant lequel un client peut demander un retour.",
+    )
+    return_coupon_delay_hours = models.PositiveSmallIntegerField(
+        default=24,
+        help_text="Délai maximum (en heures) d'émission du coupon avoir après réception du colis dans nos locaux.",
+    )
+    coupon_validity_days = models.PositiveSmallIntegerField(
+        default=90,
+        help_text="Durée de validité (en jours) des coupons avoir émis suite à un retour.",
+    )
+    coupon_cashout_processing_days = models.PositiveSmallIntegerField(
+        default=3,
+        help_text="Délai (en jours ouvrés) de traitement et virement en argent réel après demande de retrait d'un coupon.",
+    )
     shipping_periphery_communes = models.CharField(
         max_length=400,
         default="yopougon,abobo,bingerville,anyama,grand-bassam,songon",
         blank=True,
         help_text="Communes d'Abidjan périphérique séparées par des virgules.",
+    )
+    defer_non_urgent_emails = models.BooleanField(
+        default=False,
+        help_text="Si activé, les e-mails non urgents (Bienvenue, Newsletter, Drops, Alertes équipe) sont mis en file d'attente différée au lieu d'être envoyés instantanément.",
     )
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -1092,6 +1172,69 @@ class EditorialShot(models.Model):
 
     def __str__(self):
         return f"{self.campaign.code} • {self.plate_code}"
+
+
+class QueuedEmail(models.Model):
+    """
+    File d'attente d'e-mails différés (non-urgents ou en échec temporaire de quota SMTP Brevo).
+    Permet de renvoyer proprement les e-mails en attente une fois le quota réinitialisé, sans perte.
+    """
+
+    class StatusChoices(models.TextChoices):
+        PENDING = "PENDING", "En attente"
+        SENT = "SENT", "Envoyé"
+        FAILED = "FAILED", "Échec définitif"
+
+    uid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
+    to_emails = models.TextField(help_text="Destinataire(s) séparés par des virgules")
+    subject = models.CharField(max_length=255)
+    html_body = models.TextField()
+    reply_to = models.CharField(max_length=255, blank=True, default="")
+    category = models.CharField(
+        max_length=40,
+        default="GENERAL",
+        db_index=True,
+        help_text="Ex: WELCOME, NEWSLETTER, DROP, ORDER, RMA, STOCK_ALERT, SECURITY",
+    )
+    status = models.CharField(
+        max_length=16,
+        choices=StatusChoices.choices,
+        default=StatusChoices.PENDING,
+        db_index=True,
+    )
+    attempts = models.PositiveSmallIntegerField(default=0)
+    last_error = models.TextField(blank=True, default="")
+    sent_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "E-mail en file d'attente"
+        verbose_name_plural = "File d'attente E-mails"
+        ordering = ["created_at", "id"]
+
+    def __str__(self):
+        return f"[{self.status}] {self.category} → {self.to_emails[:60]}"
+
+
+class DailyEmailUsage(models.Model):
+    """Compteur journalier (UTC) des e-mails envoyés via Brevo afin de réserver un quota prioritaire aux OTP et mots de passe."""
+
+    date = models.DateField(unique=True, db_index=True)
+    sent_count = models.PositiveIntegerField(default=0)
+    critical_sent_count = models.PositiveIntegerField(default=0)
+    secondary_sent_count = models.PositiveIntegerField(default=0)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "Quota E-mail Journalier"
+        verbose_name_plural = "Quotas E-mails Journaliers"
+        ordering = ["-date"]
+
+    def __str__(self):
+        return f"{self.date} : {self.sent_count} envoyés ({self.critical_sent_count} prioritaires)"
+
+
 
 
 

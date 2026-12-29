@@ -221,10 +221,12 @@ def generate_order_invoice_pdf(
     c.text(56, y - 30, str(order.get("full_name") or "Client ETSLE"), size=11, bold=True, r=obs[0], g=obs[1], b=obs[2])
     c.text(56, y - 46, str(order.get("email") or ""), size=9, r=muted[0], g=muted[1], b=muted[2])
     c.text(56, y - 60, str(order.get("phone") or ""), size=9, r=muted[0], g=muted[1], b=muted[2])
+    pm_raw = str(order.get("payment_method") or "WAVE")
+    pm_label = "Paiement à la livraison (COD)" if pm_raw.upper() in {"COD", "CASH_ON_DELIVERY"} else pm_raw
     c.text(
         56,
         y - 76,
-        f"Paiement : {order.get('payment_method', 'WAVE')}"
+        f"Paiement : {pm_label}"
         + (f" (Réf. {order.get('payment_reference')})" if order.get("payment_reference") else ""),
         size=8.5,
         r=muted[0],
@@ -292,7 +294,7 @@ def generate_order_invoice_pdf(
 
     next_y = tot_y - 20
     if discount > 0:
-        promo_lbl = f"Remise ({order.get('promo_code')})" if order.get("promo_code") else "Remise"
+        promo_lbl = f"Remise promo ({order.get('promo_code')})" if order.get("promo_code") else "Remise promo"
         c.text(box_x + 12, next_y, promo_lbl, size=9, r=0.10, g=0.50, b=0.25)
         c.text_right(PAGE_W - 52, next_y, f"-{_fmt_fcfa(discount)}", size=9, bold=True, r=0.10, g=0.50, b=0.25)
         next_y -= 16

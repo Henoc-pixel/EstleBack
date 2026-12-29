@@ -34,7 +34,9 @@ class Command(BaseCommand):
                 status=Order.StatusChoices.PENDING,
                 payment_status=Order.PaymentStatusChoices.PENDING,
                 created_at__lt=cutoff,
-            ).values_list("id", flat=True)
+            )
+            .exclude(payment_method__in=["COD", "CASH_ON_DELIVERY"])
+            .values_list("id", flat=True)
         )
 
         cancelled_count = 0

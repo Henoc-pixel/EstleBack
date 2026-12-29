@@ -326,7 +326,22 @@ class AdminProductWriteSchema(BaseModel):
 
 
 class AdminVariantStockPatchSchema(BaseModel):
-    stock: int = Field(..., ge=0)
+    stock: int = Field(..., ge=0, le=99999)
+    reason: str = Field("", max_length=160)
+    notify_alerts: bool = True
+
+
+class AdminBulkRestockSchema(BaseModel):
+    variant_ids: List[str] = Field(..., min_length=1, max_length=200)
+    mode: str = Field("ADD", pattern=r"^(ADD|SET)$")
+    quantity: int = Field(..., ge=-9999, le=99999)
+    reason: str = Field("Réapprovisionnement atelier", max_length=160)
+    notify_alerts: bool = True
+
+
+class AdminReturnMarkReceivedSchema(BaseModel):
+    restock_item: bool = True
+    notify_alerts: bool = True
 
 
 class AdminCollectionWriteSchema(BaseModel):
@@ -518,6 +533,12 @@ CollectionDetailSchema.model_rebuild()
 
 
 # --- CODES PROMO, WISHLIST, SUIVI, RETOURS RMA, ALERTES STOCK, NEWSLETTER ---
+class PromoAssignedUserSchema(BaseModel):
+    id: str
+    email: str
+    full_name: str = ""
+
+
 class PromoCodeOutSchema(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -528,9 +549,12 @@ class PromoCodeOutSchema(BaseModel):
     discount_value: int
     min_order_fcfa: int
     max_uses: int
+    max_uses_per_customer: int = 0
     uses_count: int
     expires_at: Optional[datetime] = None
     is_active: bool
+    is_exclusive: bool = False
+    assigned_users: List[PromoAssignedUserSchema] = []
     created_at: datetime
 
 
@@ -541,14 +565,40 @@ class PromoCodeWriteSchema(BaseModel):
     discount_value: int = Field(default=10, ge=0)
     min_order_fcfa: int = Field(default=0, ge=0)
     max_uses: int = Field(default=0, ge=0)
+    max_uses_per_customer: int = Field(default=0, ge=0)
     expires_at: Optional[datetime] = None
     is_active: bool = True
+    assigned_user_ids: List[str] = []
+
+
+class CustomerCouponItemSchema(BaseModel):
+    id: str
+    code: str
+    description: str
+    source: str  # "RETURN" | "ASSIGNED"
+    discount_type: str
+    discount_value: int
+    min_order_fcfa: int = 0
+    max_uses: int = 0
+    max_uses_per_customer: int = 0
+    uses_count: int = 0
+    customer_uses_count: int = 0
+    expires_at: Optional[datetime] = None
+    is_active: bool = True
+    status_badge: str  # "DISPONIBLE" | "UTILISÉ" | "GELÉ" | "TRANSFÉRÉ" | "EXPIRÉ" | "INACTIF"
+    return_id: Optional[str] = None
+    order_number: str = ""
+    item_label: str = ""
+    cashout_status: str = "NONE"
+    cashout_transfer_reference: str = ""
+    created_at: datetime
 
 
 class PromoValidateInSchema(BaseModel):
     code: str
     subtotal_fcfa: int = Field(..., ge=0)
     shipping_fee_fcfa: int = Field(default=0, ge=0)
+    email: str = ""
 
 
 class PromoValidateOutSchema(BaseModel):
@@ -566,7 +616,9 @@ class OrderTrackInSchema(BaseModel):
 
 
 class ReturnRequestCreateSchema(BaseModel):
-    request_type: str = Field(default="EXCHANGE", pattern=r"^(EXCHANGE|REFUND)$")
+    request_type: str = Field(default="COUPON", pattern=r"^(EXCHANGE|COUPON|REFUND)$")
+    order_item_id: Optional[str] = None
+    quantity: int = Field(default=1, ge=1, le=20)
     reason: str = Field(..., min_length=3, max_length=200)
     desired_size: str = ""
     details: str = ""
@@ -576,6 +628,26 @@ class ReturnRequestOutSchema(BaseModel):
     id: UidField
     order_id: str
     order_number: str
+    order_item_id: Optional[str] = None
+    quantity: int = 1
+    item_label: str = ""
+    refund_amount_fcfa: int = 0
+    issued_coupon_code: str = ""
+    coupon_issued_at: Optional[datetime] = None
+    coupon_is_used: bool = False
+    coupon_is_active: bool = False
+    coupon_expires_at: Optional[datetime] = None
+    item_received_in_premises: bool = False
+    item_received_at: Optional[datetime] = None
+    item_received_by: str = ""
+    cashout_status: str = "NONE"
+    cashout_method: str = ""
+    cashout_account_name: str = ""
+    cashout_account_details: str = ""
+    cashout_requested_at: Optional[datetime] = None
+    cashout_processed_at: Optional[datetime] = None
+    cashout_transfer_reference: str = ""
+    cashout_admin_note: str = ""
     customer_name: str
     customer_email: str
     request_type: str
@@ -590,6 +662,19 @@ class ReturnRequestOutSchema(BaseModel):
 class AdminReturnPatchSchema(BaseModel):
     status: str = Field(..., pattern=r"^(PENDING|APPROVED|REJECTED|COMPLETED)$")
     admin_note: str = ""
+    issue_coupon: bool = False
+
+
+class ReturnCashoutRequestSchema(BaseModel):
+    cashout_method: str = Field(..., pattern=r"^(WAVE|ORANGE_MONEY|MTN_MOMO|MOOV_MONEY|BANK_TRANSFER)$")
+    cashout_account_name: str = Field(..., min_length=2, max_length=150)
+    cashout_account_details: str = Field(..., min_length=6, max_length=200)
+
+
+class AdminReturnCashoutPatchSchema(BaseModel):
+    cashout_status: str = Field(..., pattern=r"^(APPROVED|TRANSFERRED|REJECTED)$")
+    cashout_transfer_reference: str = Field("", max_length=120)
+    cashout_admin_note: str = Field("", max_length=255)
 
 
 class StockAlertCreateSchema(BaseModel):
@@ -632,11 +717,22 @@ class CompanySettingsOutSchema(BaseModel):
     instagram_url: str
     tiktok_handle: str
     tiktok_url: str
+    facebook_url: str = ""
+    x_url: str = ""
+    youtube_url: str = ""
+    snapchat_url: str = ""
+    linkedin_url: str = ""
     shipping_free_threshold_fcfa: int = 180000
     shipping_abidjan_center_fcfa: int = 2000
     shipping_abidjan_periphery_fcfa: int = 3000
     shipping_interior_fcfa: int = 5000
+    shipping_international_fcfa: int = 25000
+    shipping_international_free_threshold_fcfa: int = 350000
     shipping_periphery_communes: str = "yopougon,abobo,bingerville,anyama,grand-bassam,songon"
+    return_window_days: int = 14
+    return_coupon_delay_hours: int = 24
+    coupon_validity_days: int = 90
+    coupon_cashout_processing_days: int = 3
     updated_at: datetime
 
 
@@ -658,14 +754,25 @@ class CompanySettingsWriteSchema(BaseModel):
     instagram_url: str = Field("", max_length=300)
     tiktok_handle: str = Field("", max_length=80)
     tiktok_url: str = Field("", max_length=300)
+    facebook_url: str = Field("", max_length=300)
+    x_url: str = Field("", max_length=300)
+    youtube_url: str = Field("", max_length=300)
+    snapchat_url: str = Field("", max_length=300)
+    linkedin_url: str = Field("", max_length=300)
     shipping_free_threshold_fcfa: int = Field(180000, ge=0)
     shipping_abidjan_center_fcfa: int = Field(2000, ge=0)
     shipping_abidjan_periphery_fcfa: int = Field(3000, ge=0)
     shipping_interior_fcfa: int = Field(5000, ge=0)
+    shipping_international_fcfa: int = Field(25000, ge=0)
+    shipping_international_free_threshold_fcfa: int = Field(350000, ge=0)
     shipping_periphery_communes: str = Field(
         "yopougon,abobo,bingerville,anyama,grand-bassam,songon",
         max_length=400,
     )
+    return_window_days: int = Field(14, ge=1, le=90)
+    return_coupon_delay_hours: int = Field(24, ge=1, le=168)
+    coupon_validity_days: int = Field(90, ge=7, le=730)
+    coupon_cashout_processing_days: int = Field(3, ge=1, le=30)
 
 
 class SizeGuideOutSchema(BaseModel):

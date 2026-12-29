@@ -13,9 +13,11 @@ import hashlib
 import hmac
 import json
 import os
+import sys
 import urllib.error
 import urllib.request
 from typing import Dict, Optional
+from django.conf import settings
 
 
 # Correspondance codes ETSLE -> paymentMethod officiel Jèko Partner API
@@ -121,10 +123,19 @@ def init_payment_session(
                         "checkout_url": redirect_url,
                         "mode": "LIVE",
                     }
-        except (urllib.error.URLError, urllib.error.HTTPError, ValueError, TimeoutError):
-            pass
+        except (urllib.error.URLError, urllib.error.HTTPError, ValueError, TimeoutError) as exc:
+            if not settings.DEBUG and "test" not in sys.argv:
+                raise RuntimeError(
+                    "Passerelle de paiement Jèko momentanément indisponible. Veuillez réessayer."
+                ) from exc
 
-    # Fallback fluide en développement local (sans clés Jèko configurées)
+    # En production (DEBUG=False), ne jamais simuler un paiement validé si Jèko est absent ou en erreur
+    if not settings.DEBUG and "test" not in sys.argv:
+        raise RuntimeError(
+            "Passerelle de paiement Jèko non configurée en production."
+        )
+
+    # Fallback fluide uniquement en développement local (DEBUG=True)
     return {
         "gateway_ref": f"ETSLE-JEKO-SANDBOX-{order_number}",
         "checkout_url": "",

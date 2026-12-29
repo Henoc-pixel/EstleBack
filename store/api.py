@@ -16,11 +16,18 @@ from ninja import File, Form, Query, Router, UploadedFile
 from ninja.errors import HttpError
 from core.mailer import (
     fire_and_forget_email,
+    flush_queued_emails_sync,
+    get_daily_email_quota_status_sync,
+    render_back_in_stock_email,
     render_drop_alert_email,
     render_newsletter_welcome_email,
     render_order_confirmation_email,
     render_rma_email,
     render_stock_alert_email,
+    resolve_public_site_url,
+    send_brevo_email,
+    send_brevo_email_sync,
+    send_or_defer_email,
 )
 from core.turnstile import verify_turnstile_token
 from core.uid_utils import get_optional_by_uid, parse_uuid
@@ -29,6 +36,7 @@ from accounts.auth_helpers import (
     AsyncAuthBearer,
     create_notification,
     decode_token,
+    optional_authenticate_request,
     record_audit,
     require_permission,
 )
@@ -55,6 +63,7 @@ from .models import (
     ProductSubCategory,
     ProductVariant,
     PromoCode,
+    QueuedEmail,
     ReturnRequest,
     SiteAnnouncement,
     SiteContent,
@@ -79,11 +88,14 @@ from .r2_storage import (
 )
 from .schemas import (
     AdminImageInputSchema,
+    AdminBulkRestockSchema,
     AdminCollectionWriteSchema,
     AdminLookWriteSchema,
     AdminOrderStatusPatchSchema,
     AdminPaymentToggleSchema,
     AdminProductWriteSchema,
+    AdminReturnCashoutPatchSchema,
+    AdminReturnMarkReceivedSchema,
     AdminReturnPatchSchema,
     AdminReviewModerateSchema,
     AdminSiteContentPatchSchema,
@@ -95,6 +107,7 @@ from .schemas import (
     CollectionSchema,
     CompanySettingsOutSchema,
     CompanySettingsWriteSchema,
+    CustomerCouponItemSchema,
     DropEventOutSchema,
     DropEventWriteSchema,
     DropSubscribeSchema,
@@ -126,6 +139,7 @@ from .schemas import (
     PromoCodeWriteSchema,
     PromoValidateInSchema,
     PromoValidateOutSchema,
+    ReturnCashoutRequestSchema,
     ReturnRequestCreateSchema,
     ReturnRequestOutSchema,
     ReviewCreateSchema,
@@ -222,7 +236,7 @@ async def _serialize_product(
         single_map = await _get_rating_stats_map([p.id])
         avg_rating, rev_count = single_map.get(p.id, (0.0, 0))
 
-    default_img = "https://images.unsplash.com/photo-1509631179647-0177331693ae?w=1200&auto=format&fit=crop&q=80"
+    default_img = "/images/universes/clothing.webp"
     primary_image = images[0].resolved_url if (len(images) > 0 and images[0].resolved_url) else default_img
     secondary_image = images[1].resolved_url if (len(images) > 1 and images[1].resolved_url) else primary_image
 
@@ -298,7 +312,16 @@ async def _serialize_product(
 
 
 async def _serialize_order(order: Order) -> dict:
-    items_qs = OrderItem.objects.filter(order_id=order.id).select_related("product", "variant").order_by("id")
+    prefetched = getattr(order, "_prefetched_objects_cache", {})
+    if "items" in prefetched:
+        raw_items = sorted(list(prefetched["items"]), key=lambda it: it.id)
+    else:
+        raw_items = [
+            it
+            async for it in OrderItem.objects.filter(order_id=order.id)
+            .select_related("product", "variant")
+            .order_by("id")
+        ]
     items = [
         {
             "id": str(it.uid),
@@ -313,7 +336,7 @@ async def _serialize_order(order: Order) -> dict:
             "quantity": it.quantity,
             "subtotal_fcfa": it.subtotal_fcfa,
         }
-        async for it in items_qs
+        for it in raw_items
     ]
     return {
         "id": str(order.uid),
@@ -440,6 +463,8 @@ def _calculate_shipping_fcfa(zone_type: str, city: str, commune: str, subtotal: 
         abidjan_center = int(cfg.shipping_abidjan_center_fcfa)
         abidjan_periphery = int(cfg.shipping_abidjan_periphery_fcfa)
         interior_fee = int(cfg.shipping_interior_fcfa)
+        intl_fee = int(cfg.shipping_international_fcfa)
+        intl_free_threshold = int(cfg.shipping_international_free_threshold_fcfa or 0)
         peripherie = {
             c.strip().lower()
             for c in (cfg.shipping_periphery_communes or "").split(",")
@@ -450,11 +475,18 @@ def _calculate_shipping_fcfa(zone_type: str, city: str, commune: str, subtotal: 
         abidjan_center = 2000
         abidjan_periphery = 3000
         interior_fee = 5000
+        intl_fee = 25000
+        intl_free_threshold = 350000
         peripherie = {"yopougon", "abobo", "bingerville", "anyama", "grand-bassam", "songon"}
 
-    if zone_type.upper() == "ABIDJAN" and free_threshold > 0 and subtotal >= free_threshold:
+    zone = (zone_type or "ABIDJAN").strip().upper()
+    if zone == "INTERNATIONAL":
+        if intl_free_threshold > 0 and subtotal >= intl_free_threshold:
+            return 0
+        return intl_fee
+    if zone == "ABIDJAN" and free_threshold > 0 and subtotal >= free_threshold:
         return 0
-    if zone_type.upper() == "INTERIEUR" or city.lower() != "abidjan":
+    if zone == "INTERIEUR" or city.lower() != "abidjan":
         return interior_fee
     if commune.strip().lower() in peripherie:
         return abidjan_periphery
@@ -847,8 +879,19 @@ def _execute_atomic_order(
                 "subtotal_fcfa": line_total,
             })
 
+        zone_upper = (data.delivery_zone_type or "ABIDJAN").strip().upper()
+        if zone_upper not in {"ABIDJAN", "INTERIEUR", "INTERNATIONAL"}:
+            raise HttpError(400, "Zone de livraison invalide (ABIDJAN, INTERIEUR ou INTERNATIONAL).")
+
+        is_cod = pm.code.upper() in {"COD", "CASH_ON_DELIVERY"}
+        if is_cod and zone_upper == "INTERNATIONAL":
+            raise HttpError(
+                400,
+                "Le paiement à la livraison est disponible uniquement en Côte d'Ivoire (Abidjan & Intérieur).",
+            )
+
         shipping_fee = _calculate_shipping_fcfa(
-            data.delivery_zone_type, data.city, data.commune, subtotal_fcfa
+            zone_upper, data.city, data.commune, subtotal_fcfa
         )
         discount_fcfa = 0
         applied_promo_code = ""
@@ -864,6 +907,30 @@ def _execute_atomic_order(
                 raise HttpError(400, f"Le code promo '{promo.code}' a expiré.")
             if promo.max_uses > 0 and promo.uses_count >= promo.max_uses:
                 raise HttpError(400, f"Le code promo '{promo.code}' a atteint sa limite d'utilisation.")
+            if promo.assigned_users.exists():
+                if not user_id or not promo.assigned_users.filter(id=user_id).exists():
+                    raise HttpError(
+                        400,
+                        f"Le code privilège '{promo.code}' est personnel et réservé au client concerné. Connectez-vous au compte associé pour l'utiliser.",
+                    )
+            if int(getattr(promo, "max_uses_per_customer", 0) or 0) > 0:
+                cust_q = Q()
+                if user_id:
+                    cust_q |= Q(user_id=user_id)
+                clean_email = (data.email or "").strip().lower()
+                if clean_email:
+                    cust_q |= Q(email__iexact=clean_email)
+                if cust_q:
+                    used_by_customer = (
+                        Order.objects.filter(cust_q, promo_code__iexact=promo.code)
+                        .exclude(status=Order.StatusChoices.CANCELLED)
+                        .count()
+                    )
+                    if used_by_customer >= int(promo.max_uses_per_customer):
+                        raise HttpError(
+                            400,
+                            f"Vous avez déjà utilisé le code promo '{promo.code}' (limité à {promo.max_uses_per_customer} utilisation(s) par client).",
+                        )
             if subtotal_fcfa < promo.min_order_fcfa:
                 raise HttpError(
                     400,
@@ -897,8 +964,8 @@ def _execute_atomic_order(
             longitude=data.longitude,
             payment_method=pm.code,
             payment_reference=data.payment_reference or f"{pm.code}-{uuid.uuid4().hex[:6].upper()}",
-            payment_status=Order.PaymentStatusChoices.PAID,
-            status=Order.StatusChoices.CONFIRMED,
+            payment_status=Order.PaymentStatusChoices.PENDING,
+            status=Order.StatusChoices.PENDING,
             promo_code=applied_promo_code,
             discount_fcfa=discount_fcfa,
             subtotal_fcfa=subtotal_fcfa,
@@ -911,21 +978,54 @@ def _execute_atomic_order(
             notes=data.notes,
         )
 
-        # Initialisation passerelle unique Jèko (LIVE si clés configurées, sinon SANDBOX)
-        gw = init_payment_session(
-            payment_method=pm.code,
-            order_number=order.order_number,
-            amount_fcfa=total_fcfa,
-            customer_name=order.full_name,
-            customer_email=order.email,
-            customer_phone=order.phone,
-        )
-        order.payment_gateway_ref = gw.get("gateway_ref") or ""
-        order.payment_checkout_url = gw.get("checkout_url") or ""
-        if gw.get("mode") == "LIVE" and order.payment_checkout_url:
+        # Si un Coupon Avoir / Promo couvre 100% de la commande (total == 0 FCFA), validation directe sans passerelle externe
+        if total_fcfa == 0 and applied_promo_code:
+            order.payment_gateway_ref = f"COUPON-{applied_promo_code}"
+            order.payment_checkout_url = ""
+            order.payment_status = Order.PaymentStatusChoices.PAID
+            order.status = Order.StatusChoices.CONFIRMED
+            order.save(
+                update_fields=[
+                    "payment_gateway_ref",
+                    "payment_checkout_url",
+                    "payment_status",
+                    "status",
+                ]
+            )
+        elif is_cod:
+            # Paiement à la livraison (espèces ou Mobile Money au livreur) : pas de passerelle Jèko, commande confirmée, paiement en attente d'encaissement
+            order.payment_gateway_ref = f"COD-{order.order_number}"
+            order.payment_checkout_url = ""
             order.payment_status = Order.PaymentStatusChoices.PENDING
-            order.status = Order.StatusChoices.PENDING
-        order.save(update_fields=["payment_gateway_ref", "payment_checkout_url", "payment_status", "status"])
+            order.status = Order.StatusChoices.CONFIRMED
+            order.save(
+                update_fields=[
+                    "payment_gateway_ref",
+                    "payment_checkout_url",
+                    "payment_status",
+                    "status",
+                ]
+            )
+        else:
+            # Initialisation passerelle unique Jèko (fail-closed en production ; SANDBOX uniquement si DEBUG=True)
+            try:
+                gw = init_payment_session(
+                    payment_method=pm.code,
+                    order_number=order.order_number,
+                    amount_fcfa=total_fcfa,
+                    customer_name=order.full_name,
+                    customer_email=order.email,
+                    customer_phone=order.phone,
+                )
+            except RuntimeError as exc:
+                raise HttpError(502, str(exc))
+
+            order.payment_gateway_ref = gw.get("gateway_ref") or ""
+            order.payment_checkout_url = gw.get("checkout_url") or ""
+            if gw.get("mode") == "SANDBOX" and settings.DEBUG and pm.code.upper() != "COD":
+                order.payment_status = Order.PaymentStatusChoices.PAID
+                order.status = Order.StatusChoices.CONFIRMED
+            order.save(update_fields=["payment_gateway_ref", "payment_checkout_url", "payment_status", "status"])
 
         for item in prepared_items:
             OrderItem.objects.create(order=order, **item)
@@ -950,13 +1050,8 @@ async def create_order(request, data: OrderCreateSchema):
     raw_idem = (request.headers.get("Idempotency-Key") or data.idempotency_key or "").strip()[:120]
     idem_key = raw_idem if len(raw_idem) >= 8 else None
 
-    user_id = None
-    auth_header = request.headers.get("Authorization", "")
-    if auth_header.startswith("Bearer "):
-        token = auth_header.split(" ", 1)[1].strip()
-        payload = decode_token(token)
-        if payload and payload.get("token_type") == "access":
-            user_id = payload.get("user_id")
+    caller_user = await optional_authenticate_request(request)
+    user_id = caller_user.id if caller_user else None
 
     order, created = await sync_to_async(_execute_atomic_order, thread_sensitive=True)(
         data, user_id, idempotency_key=idem_key, client_ip=client_ip
@@ -983,7 +1078,7 @@ async def create_order(request, data: OrderCreateSchema):
         )
 
     # Envoi automatique de l'e-mail de confirmation client + alerte équipe via Brevo SMTP
-    site_url = os.getenv("FRONTEND_URL", "http://localhost:3000").rstrip("/")
+    site_url = resolve_public_site_url(request)
     order_items_list = [it async for it in OrderItem.objects.filter(order_id=order.id).order_by("id")]
     c_subj, c_html = render_order_confirmation_email(order, order_items_list, site_url)
     fire_and_forget_email(to=order.email, subject=c_subj, html_body=c_html)
@@ -993,11 +1088,12 @@ async def create_order(request, data: OrderCreateSchema):
         for e in (company_cfg.form_recipient_email or os.getenv("ESTLE_TEAM_EMAIL", "estlecotedivoire@gmail.com")).split(",")
         if e.strip()
     ]
-    fire_and_forget_email(
+    send_or_defer_email(
         to=team_emails,
         subject=f"[NOUVELLE COMMANDE] #{order.order_number} — {order.full_name}",
         html_body=c_html,
         reply_to=order.email,
+        category="TEAM_ORDER",
     )
     return 201, await _serialize_order(order)
 
@@ -1011,7 +1107,11 @@ async def list_my_orders(
     start, end = _clamp_pagination(limit, offset)
     user = request.auth
     orders = []
-    async for o in Order.objects.filter(Q(user_id=user.id) | Q(email__iexact=user.email)).order_by("-created_at")[start:end]:
+    async for o in (
+        Order.objects.filter(Q(user_id=user.id) | Q(email__iexact=user.email))
+        .prefetch_related("items__product", "items__variant")
+        .order_by("-created_at")[start:end]
+    ):
         orders.append(await _serialize_order(o))
     return orders
 
@@ -1054,29 +1154,28 @@ async def get_order_by_number(request, order_number: str):
     except Order.DoesNotExist:
         raise HttpError(404, "Commande introuvable.")
 
-    # Vérifier si l'appelant est le propriétaire authentifié ou un administrateur
+    # Vérifier si l'appelant est le propriétaire authentifié ou un administrateur (Bearer ou cookie + sec_fp)
     is_owner_or_admin = False
-    auth_header = request.headers.get("Authorization", "")
-    if auth_header.startswith("Bearer "):
-        payload = decode_token(auth_header[7:].strip())
-        uid_claim = payload.get("user_id") or payload.get("sub") if payload else None
-        if uid_claim:
-            User = get_user_model()
-            caller = await User.objects.filter(id=uid_claim, is_active=True).afirst()
-            if caller and (
-                caller.is_staff
-                or caller.is_superuser
-                or order.user_id == caller.id
-                or caller.email.lower() == order.email.lower()
-            ):
-                is_owner_or_admin = True
+    caller = await optional_authenticate_request(request)
+    if caller and (
+        caller.is_staff
+        or caller.is_superuser
+        or order.user_id == caller.id
+        or caller.email.lower() == order.email.lower()
+    ):
+        is_owner_or_admin = True
 
     serialized = await _serialize_order(order)
     if not is_owner_or_admin:
-        # Masquer les données personnelles sensibles pour tout visiteur non authentifié
+        # Masquer TOUTES les données personnelles sensibles pour tout visiteur non authentifié
         serialized["email"] = _mask_email(serialized.get("email", ""))
         serialized["phone"] = _mask_phone(serialized.get("phone", ""))
-        serialized["address"] = "Adresse protégée"
+        serialized["full_name"] = "Client ETSLE"
+        serialized["address_details"] = "Adresse protégée"
+        serialized["landmark"] = ""
+        serialized["latitude"] = None
+        serialized["longitude"] = None
+        serialized["notes"] = ""
     return serialized
 
 
@@ -1365,6 +1464,13 @@ async def admin_create_product(request, data: AdminProductWriteSchema):
             )
 
     p_full = await Product.objects.select_related("collection", "subcategory").aget(id=p.id)
+    await record_audit(
+        request.auth,
+        "PRODUCT_CREATED",
+        f"Création pièce {p_full.name} ({p_full.sku}) — {p_full.price_fcfa} FCFA",
+        "Product",
+        str(p_full.uid),
+    )
     return 201, await _serialize_product(p_full)
 
 
@@ -1456,17 +1562,152 @@ async def admin_toggle_product_out_of_stock(request, product_id: str):
     return await _serialize_product(p)
 
 
+def _trigger_stock_alerts_sync(
+    product_id: int,
+    product_name: str,
+    product_slug: str,
+    size: str,
+    new_stock: int = 1,
+    max_cap: int = 30,
+) -> int:
+    """
+    Notifie par e-mail les clients en liste d'attente StockAlert lorsqu'une variante repasse en stock (0 -> >0).
+    Plafond intelligent FIFO (premier inscrit, premier servi) : min(new_stock * 3, max_cap)
+    pour protéger le quota Brevo et éviter de notifier plus de clients que le stock disponible.
+    """
+    limit = min(max(1, int(new_stock or 1)) * 3, max(1, int(max_cap)))
+    pending = list(
+        StockAlert.objects.filter(product_id=product_id, notified=False)
+        .filter(Q(size="") | Q(size__iexact=size))
+        .order_by("created_at", "id")[:limit]
+    )
+    if not pending:
+        return 0
+    site_url = resolve_public_site_url()
+    product_url = f"{site_url}/product/{product_slug}"
+    subject, html_body = render_back_in_stock_email(product_name, product_url, size=size)
+    sent_count = 0
+    for alert in pending:
+        res = send_brevo_email_sync(
+            to=alert.email,
+            subject=subject,
+            html_body=html_body,
+            queue_on_failure=False,
+            category="STOCK_ALERT",
+        )
+        if res.get("delivered"):
+            StockAlert.objects.filter(id=alert.id).update(notified=True)
+            sent_count += 1
+        else:
+            # Quota Brevo atteint ou erreur SMTP : on stoppe immédiatement pour garder les clients restants en attente
+            break
+    return sent_count
+
+
 @router.patch("/v-ctrl-x9k/variants/{variant_id}/stock", response=dict, auth=AsyncAdminAuthBearer())
 async def admin_update_variant_stock(request, variant_id: str, data: AdminVariantStockPatchSchema):
     require_permission(request.auth, "products.manage")
     var_uid = parse_uuid(variant_id, "Variante introuvable.")
-    try:
-        v = await ProductVariant.objects.aget(uid=var_uid)
-    except ProductVariant.DoesNotExist:
-        raise HttpError(404, "Variante introuvable.")
-    v.stock = data.stock
-    await v.asave(update_fields=["stock"])
-    return {"id": str(v.uid), "stock": v.stock, "size": v.size, "color_name": v.color_name}
+
+    def _update_single():
+        with transaction.atomic():
+            v = (
+                ProductVariant.objects.select_for_update()
+                .select_related("product")
+                .filter(uid=var_uid)
+                .first()
+            )
+            if not v:
+                raise HttpError(404, "Variante introuvable.")
+            prev_stock = int(v.stock)
+            v.stock = data.stock
+            v.save(update_fields=["stock"])
+            notified_count = 0
+            if prev_stock == 0 and v.stock > 0 and data.notify_alerts:
+                notified_count = _trigger_stock_alerts_sync(
+                    v.product_id, v.product.name, v.product.slug, v.size, new_stock=v.stock
+                )
+            return v, prev_stock, notified_count
+
+    v, prev_stock, notified_count = await sync_to_async(_update_single, thread_sensitive=True)()
+    reason_txt = (data.reason or "").strip()
+    await record_audit(
+        request.auth,
+        "STOCK_ADJUSTED",
+        f"Stock {v.product.name} ({v.size} / {v.color_name}) : {prev_stock} → {v.stock}"
+        + (f" | Motif : {reason_txt}" if reason_txt else "")
+        + (f" | {notified_count} alerte(s) client notifiée(s)" if notified_count else ""),
+        "ProductVariant",
+        str(v.uid),
+        metadata={"before": {"stock": prev_stock}, "after": {"stock": v.stock}},
+    )
+    return {
+        "id": str(v.uid),
+        "stock": v.stock,
+        "prev_stock": prev_stock,
+        "size": v.size,
+        "color_name": v.color_name,
+        "notified_alerts_count": notified_count,
+    }
+
+
+@router.post("/v-ctrl-x9k/inventory/bulk-restock", response=dict, auth=AsyncAdminAuthBearer())
+async def admin_bulk_restock(request, data: AdminBulkRestockSchema):
+    """Réapprovisionnement / ajustement de stock atomique par lot avec audit et notifications StockAlert auto."""
+    require_permission(request.auth, "products.manage")
+    parsed_uids = [parse_uuid(vid, "Identifiant de variante invalide.") for vid in data.variant_ids]
+
+    def _bulk_sync():
+        with transaction.atomic():
+            variants = list(
+                ProductVariant.objects.select_for_update()
+                .select_related("product")
+                .filter(uid__in=parsed_uids)
+                .order_by("id")
+            )
+            if not variants:
+                raise HttpError(404, "Aucune variante trouvée pour ce réapprovisionnement.")
+            total_delta = 0
+            notified_total = 0
+            restocked_labels: list[str] = []
+            for v in variants:
+                prev_stock = int(v.stock)
+                if data.mode == "SET":
+                    next_stock = max(0, int(data.quantity))
+                else:
+                    next_stock = max(0, prev_stock + int(data.quantity))
+                if next_stock != prev_stock:
+                    v.stock = next_stock
+                    v.save(update_fields=["stock"])
+                    total_delta += next_stock - prev_stock
+                    restocked_labels.append(f"{v.product.name} ({v.size}): {prev_stock}→{next_stock}")
+                    if prev_stock == 0 and next_stock > 0 and data.notify_alerts:
+                        notified_total += _trigger_stock_alerts_sync(
+                            v.product_id, v.product.name, v.product.slug, v.size, new_stock=next_stock
+                        )
+            return len(variants), total_delta, notified_total, restocked_labels
+
+    updated_count, total_delta, notified_total, labels = await sync_to_async(
+        _bulk_sync, thread_sensitive=True
+    )()
+    reason_clean = (data.reason or "Réapprovisionnement atelier").strip()
+    sign = "+" if total_delta >= 0 else ""
+    preview = ", ".join(labels[:5]) + ("..." if len(labels) > 5 else "")
+    await record_audit(
+        request.auth,
+        "STOCK_BULK_RESTOCK",
+        f"Réapprovisionnement lot ({updated_count} variante(s), {sign}{total_delta} unité(s)) — Motif : {reason_clean}"
+        + (f" | {preview}" if preview else "")
+        + (f" | {notified_total} client(s) StockAlert notifié(s)" if notified_total else ""),
+        "ProductVariant",
+        "BULK",
+    )
+    return {
+        "updated_count": updated_count,
+        "total_units_delta": total_delta,
+        "notified_alerts_count": notified_total,
+        "reason": reason_clean,
+    }
 
 
 @router.delete("/v-ctrl-x9k/products/{product_id}", response=dict, auth=AsyncAdminAuthBearer())
@@ -1509,6 +1750,14 @@ async def admin_delete_product(request, product_id: str):
                 await media_obj.adelete()
                 cleaned_r2_keys.append(rel_key)
 
+    await record_audit(
+        request.auth,
+        "PRODUCT_DELETED",
+        f"Produit supprimé : {p.name} ({p.sku})",
+        "Product",
+        str(prod_uid),
+    )
+
     return {
         "deleted": True,
         "archived": False,
@@ -1529,7 +1778,13 @@ async def admin_list_collections(
     require_permission(request.auth, "collections.manage")
     start, end = _clamp_pagination(limit, offset)
     out = []
-    async for c in Collection.objects.filter().order_by("showcase_index", "id")[start:end]:
+    async for c in (
+        Collection.objects.annotate(
+            annotated_product_count=Count("products", distinct=True),
+            annotated_look_count=Count("looks", distinct=True),
+        )
+        .order_by("showcase_index", "id")[start:end]
+    ):
         out.append(await _serialize_collection(c))
     return out
 
@@ -1711,28 +1966,87 @@ async def admin_list_orders(
 async def admin_update_order_status(request, order_id: str, data: AdminOrderStatusPatchSchema):
     require_permission(request.auth, "orders.manage")
     ord_uid = parse_uuid(order_id, "Commande introuvable.")
-    try:
-        o = await Order.objects.aget(uid=ord_uid)
-    except Order.DoesNotExist:
-        raise HttpError(404, "Commande introuvable.")
 
-    prev_status = o.status
-    prev_tracking = o.tracking_number or ""
-    o.status = data.status
-    if data.payment_status:
-        o.payment_status = data.payment_status
-    if data.carrier_name is not None:
-        o.carrier_name = data.carrier_name.strip()[:120]
-    if data.tracking_number is not None:
-        o.tracking_number = data.tracking_number.strip()[:120]
     if data.tracking_url is not None:
-        clean_turl = data.tracking_url.strip()[:500]
-        if clean_turl and not (clean_turl.startswith("https://") or clean_turl.startswith("http://")):
+        clean_turl_check = data.tracking_url.strip()[:500]
+        if clean_turl_check and not (
+            clean_turl_check.startswith("https://") or clean_turl_check.startswith("http://")
+        ):
             raise HttpError(400, "L'URL de suivi doit commencer par https:// ou http://.")
-        o.tracking_url = clean_turl
-    if data.status == Order.StatusChoices.DELIVERED and not o.delivered_at:
-        o.delivered_at = timezone.now()
-    await o.asave()
+
+    def _update_order_atomic():
+        restored_units = 0
+        notified_alerts = 0
+        with transaction.atomic():
+            o = Order.objects.select_for_update().filter(uid=ord_uid).first()
+            if not o:
+                raise HttpError(404, "Commande introuvable.")
+
+            prev_status = o.status
+            prev_tracking = o.tracking_number or ""
+            o.status = data.status
+            if data.payment_status:
+                o.payment_status = data.payment_status
+            if data.carrier_name is not None:
+                o.carrier_name = data.carrier_name.strip()[:120]
+            if data.tracking_number is not None:
+                o.tracking_number = data.tracking_number.strip()[:120]
+            if data.tracking_url is not None:
+                o.tracking_url = data.tracking_url.strip()[:500]
+
+            if data.status == Order.StatusChoices.DELIVERED:
+                if not o.delivered_at:
+                    o.delivered_at = timezone.now()
+                if (
+                    o.payment_method.upper() in {"COD", "CASH_ON_DELIVERY"}
+                    and o.payment_status == Order.PaymentStatusChoices.PENDING
+                ):
+                    o.payment_status = Order.PaymentStatusChoices.PAID
+
+            # Restauration atomique du stock (1 seule fois) lorsqu'une commande passe à CANCELLED
+            if (
+                prev_status != Order.StatusChoices.CANCELLED
+                and data.status == Order.StatusChoices.CANCELLED
+            ):
+                items = list(
+                    OrderItem.objects.filter(order_id=o.id, variant_id__isnull=False)
+                )
+                variant_ids = [it.variant_id for it in items if it.variant_id]
+                variants_map = {
+                    v.id: v
+                    for v in ProductVariant.objects.select_for_update()
+                    .select_related("product")
+                    .filter(id__in=variant_ids)
+                }
+                for it in items:
+                    v = variants_map.get(it.variant_id)
+                    if not v:
+                        continue
+                    prev_s = int(v.stock)
+                    qty = max(1, int(it.quantity or 1))
+                    v.stock = prev_s + qty
+                    v.save(update_fields=["stock"])
+                    restored_units += qty
+                    if prev_s == 0 and v.stock > 0:
+                        notified_alerts += _trigger_stock_alerts_sync(
+                            v.product_id, v.product.name, v.product.slug, v.size, new_stock=v.stock
+                        )
+
+            o.save()
+            return o, prev_status, prev_tracking, restored_units, notified_alerts
+
+    o, prev_status, prev_tracking, restored_units, notified_alerts = await sync_to_async(
+        _update_order_atomic, thread_sensitive=True
+    )()
+    if restored_units > 0:
+        await record_audit(
+            request.auth,
+            "ORDER_CANCELLED_RESTOCK",
+            f"Commande #{o.order_number} annulée → {restored_units} unité(s) restaurée(s) en stock"
+            + (f" | {notified_alerts} alerte(s) client notifiée(s)" if notified_alerts else ""),
+            "Order",
+            str(o.uid),
+        )
 
     if o.user_id and (prev_status != data.status or (o.tracking_number and o.tracking_number != prev_tracking)):
         status_messages = {
@@ -1760,6 +2074,14 @@ async def admin_update_order_status(request, order_id: str, data: AdminOrderStat
             message=msg,
             link="/account?section=orders",
         )
+
+    await record_audit(
+        request.auth,
+        "ORDER_STATUS_UPDATED",
+        f"Commande #{o.order_number} : {prev_status} → {o.status} (paiement={o.payment_status})",
+        "Order",
+        str(o.uid),
+    )
 
     return await _serialize_order(o)
 
@@ -2505,6 +2827,42 @@ async def validate_promo_code(request, data: PromoValidateInSchema):
             "free_shipping": False,
             "message": "Ce code promo a atteint sa limite d'utilisation.",
         }
+    caller_user = await optional_authenticate_request(request)
+    if await promo.assigned_users.aexists():
+        is_allowed = bool(
+            caller_user and await promo.assigned_users.filter(id=caller_user.id).aexists()
+        )
+        if not is_allowed:
+            return {
+                "valid": False,
+                "code": promo.code,
+                "discount_type": promo.discount_type,
+                "discount_fcfa": 0,
+                "free_shipping": False,
+                "message": "Ce code privilège est personnel et réservé à un client spécifique. Connectez-vous au compte concerné pour l'utiliser.",
+            }
+    if int(getattr(promo, "max_uses_per_customer", 0) or 0) > 0:
+        cust_q = Q()
+        if caller_user:
+            cust_q |= Q(user_id=caller_user.id)
+        clean_email = (data.email or (caller_user.email if caller_user else "") or "").strip().lower()
+        if clean_email:
+            cust_q |= Q(email__iexact=clean_email)
+        if cust_q:
+            used_by_customer = await (
+                Order.objects.filter(cust_q, promo_code__iexact=promo.code)
+                .exclude(status=Order.StatusChoices.CANCELLED)
+                .acount()
+            )
+            if used_by_customer >= int(promo.max_uses_per_customer):
+                return {
+                    "valid": False,
+                    "code": promo.code,
+                    "discount_type": promo.discount_type,
+                    "discount_fcfa": 0,
+                    "free_shipping": False,
+                    "message": f"Vous avez déjà utilisé ce code promo (limité à {promo.max_uses_per_customer} utilisation(s) par client).",
+                }
     if data.subtotal_fcfa < promo.min_order_fcfa:
         return {
             "valid": False,
@@ -2537,6 +2895,163 @@ async def validate_promo_code(request, data: PromoValidateInSchema):
     }
 
 
+async def _serialize_promo_async(p: PromoCode) -> dict:
+    assigned = [
+        {
+            "id": str(u.uid),
+            "email": u.email,
+            "full_name": f"{u.first_name or ''} {u.last_name or ''}".strip() or u.email,
+        }
+        async for u in p.assigned_users.all().order_by("email")
+    ]
+    return {
+        "id": p.uid,
+        "code": p.code,
+        "description": p.description,
+        "discount_type": p.discount_type,
+        "discount_value": p.discount_value,
+        "min_order_fcfa": p.min_order_fcfa,
+        "max_uses": p.max_uses,
+        "max_uses_per_customer": int(getattr(p, "max_uses_per_customer", 0) or 0),
+        "uses_count": p.uses_count,
+        "expires_at": p.expires_at,
+        "is_active": p.is_active,
+        "is_exclusive": len(assigned) > 0,
+        "assigned_users": assigned,
+        "created_at": p.created_at,
+    }
+
+
+@router.get("/my-coupons", response=List[CustomerCouponItemSchema], auth=AsyncAuthBearer())
+async def list_my_coupons(request):
+    """
+    Retourne tous les coupons personnels du client connecté :
+    1. Coupons Avoir issus de ses retours (avec statut réel : DISPONIBLE, GELÉ, TRANSFÉRÉ, UTILISÉ, EXPIRÉ)
+    2. Coupons Privilèges / Remises personnelles attribués exclusivement à ce client par l'administration.
+    """
+    user = request.auth
+
+    def _build_sync() -> list[dict]:
+        now = timezone.now()
+        out: list[dict] = []
+        return_codes: set[str] = set()
+
+        # 1. Coupons Avoir issus des retours du client
+        rmas = list(
+            ReturnRequest.objects.filter(user_id=user.id)
+            .exclude(issued_coupon_code="")
+            .select_related("order")
+            .order_by("-coupon_issued_at", "-created_at")
+        )
+        rma_codes = [r.issued_coupon_code for r in rmas]
+        promos_by_code = {p.code: p for p in PromoCode.objects.filter(code__in=rma_codes)}
+
+        for r in rmas:
+            code = r.issued_coupon_code
+            return_codes.add(code)
+            p = promos_by_code.get(code)
+            uses = int(p.uses_count or 0) if p else 0
+            expired = bool(p and p.expires_at and p.expires_at < now)
+            if r.cashout_status == ReturnRequest.CashoutStatusChoices.TRANSFERRED:
+                badge = "TRANSFÉRÉ"
+            elif r.cashout_status in (
+                ReturnRequest.CashoutStatusChoices.REQUESTED,
+                ReturnRequest.CashoutStatusChoices.APPROVED,
+            ):
+                badge = "GELÉ"
+            elif uses > 0:
+                badge = "UTILISÉ"
+            elif expired:
+                badge = "EXPIRÉ"
+            elif p and p.is_active:
+                badge = "DISPONIBLE"
+            else:
+                badge = "INACTIF"
+
+            out.append(
+                {
+                    "id": str(p.uid) if p else str(r.uid),
+                    "code": code,
+                    "description": (p.description if p else "") or f"Coupon Avoir retour #{r.order.order_number}",
+                    "source": "RETURN",
+                    "discount_type": "FIXED",
+                    "discount_value": int(r.refund_amount_fcfa or (p.discount_value if p else 0)),
+                    "min_order_fcfa": int(p.min_order_fcfa if p else 0),
+                    "max_uses": int(p.max_uses if p else 1),
+                    "max_uses_per_customer": 1,
+                    "uses_count": uses,
+                    "customer_uses_count": uses,
+                    "expires_at": p.expires_at if p else None,
+                    "is_active": bool(p and p.is_active),
+                    "status_badge": badge,
+                    "return_id": str(r.uid),
+                    "order_number": r.order.order_number,
+                    "item_label": r.item_label or "",
+                    "cashout_status": r.cashout_status or "NONE",
+                    "cashout_transfer_reference": r.cashout_transfer_reference or "",
+                    "created_at": r.coupon_issued_at or r.created_at,
+                }
+            )
+
+        # 2. Coupons Privilèges / Remises personnelles attribués par l'admin
+        assigned_promos = list(
+            PromoCode.objects.filter(assigned_users=user)
+            .exclude(code__in=return_codes)
+            .order_by("-created_at")
+        )
+        for p in assigned_promos:
+            cust_uses = (
+                Order.objects.filter(
+                    Q(user_id=user.id) | Q(email__iexact=user.email),
+                    promo_code__iexact=p.code,
+                )
+                .exclude(status=Order.StatusChoices.CANCELLED)
+                .count()
+            )
+            expired = bool(p.expires_at and p.expires_at < now)
+            global_exhausted = p.max_uses > 0 and p.uses_count >= p.max_uses
+            cust_exhausted = (
+                int(p.max_uses_per_customer or 0) > 0
+                and cust_uses >= int(p.max_uses_per_customer)
+            )
+            if cust_exhausted or global_exhausted:
+                badge = "UTILISÉ"
+            elif expired:
+                badge = "EXPIRÉ"
+            elif not p.is_active:
+                badge = "INACTIF"
+            else:
+                badge = "DISPONIBLE"
+
+            out.append(
+                {
+                    "id": str(p.uid),
+                    "code": p.code,
+                    "description": p.description or "Code privilège personnel ETSLE",
+                    "source": "ASSIGNED",
+                    "discount_type": p.discount_type,
+                    "discount_value": int(p.discount_value),
+                    "min_order_fcfa": int(p.min_order_fcfa),
+                    "max_uses": int(p.max_uses),
+                    "max_uses_per_customer": int(p.max_uses_per_customer or 0),
+                    "uses_count": int(p.uses_count),
+                    "customer_uses_count": int(cust_uses),
+                    "expires_at": p.expires_at,
+                    "is_active": bool(p.is_active),
+                    "status_badge": badge,
+                    "return_id": None,
+                    "order_number": "",
+                    "item_label": "",
+                    "cashout_status": "NONE",
+                    "cashout_transfer_reference": "",
+                    "created_at": p.created_at,
+                }
+            )
+        return out
+
+    return await sync_to_async(_build_sync, thread_sensitive=True)()
+
+
 @router.get("/v-ctrl-x9k/promos", response=List[PromoCodeOutSchema], auth=AsyncAdminAuthBearer())
 async def admin_list_promos(
     request,
@@ -2545,7 +3060,8 @@ async def admin_list_promos(
 ):
     require_permission(request.auth, "settings.manage")
     start, end = _clamp_pagination(limit, offset)
-    return [p async for p in PromoCode.objects.filter().order_by("-created_at")[start:end]]
+    promos = [p async for p in PromoCode.objects.filter().order_by("-created_at")[start:end]]
+    return [await _serialize_promo_async(p) for p in promos]
 
 
 @router.post("/v-ctrl-x9k/promos", response={201: PromoCodeOutSchema}, auth=AsyncAdminAuthBearer())
@@ -2561,11 +3077,43 @@ async def admin_create_promo(request, data: PromoCodeWriteSchema):
         discount_value=data.discount_value,
         min_order_fcfa=data.min_order_fcfa,
         max_uses=data.max_uses,
+        max_uses_per_customer=data.max_uses_per_customer,
         expires_at=data.expires_at,
         is_active=data.is_active,
     )
-    await record_audit(request.auth, "PROMO_CREATED", f"Code promo {p.code}", "PromoCode", str(p.uid))
-    return 201, p
+    assigned_users_list = []
+    if data.assigned_user_ids:
+        from django.contrib.auth import get_user_model
+        UserModel = get_user_model()
+        uids = [parse_uuid(uid_str, "Client introuvable.") for uid_str in data.assigned_user_ids]
+        assigned_users_list = [u async for u in UserModel.objects.filter(uid__in=uids)]
+        if assigned_users_list:
+            await p.assigned_users.aset(assigned_users_list)
+            val_label = (
+                f"-{p.discount_value}%"
+                if p.discount_type == "PERCENT"
+                else f"-{p.discount_value:,} FCFA".replace(",", " ")
+                if p.discount_type == "FIXED"
+                else "Livraison offerte"
+            )
+            for u in assigned_users_list:
+                await create_notification(
+                    audience="CLIENT",
+                    recipient_id=u.id,
+                    category="ORDER",
+                    title=f"Code privilège personnel : {p.code}",
+                    message=f"La Maison ETSLE vous a attribué un code personnel ({val_label}) : {p.code}. Retrouvez-le dans Mes Coupons & Avoirs.",
+                    link="/account/coupons",
+                )
+    await record_audit(
+        request.auth,
+        "PROMO_CREATED",
+        f"Code promo {p.code}"
+        + (f" (privé : {len(assigned_users_list)} client(s))" if assigned_users_list else " (public)"),
+        "PromoCode",
+        str(p.uid),
+    )
+    return 201, await _serialize_promo_async(p)
 
 
 @router.put("/v-ctrl-x9k/promos/{promo_id}", response=PromoCodeOutSchema, auth=AsyncAdminAuthBearer())
@@ -2575,16 +3123,42 @@ async def admin_update_promo(request, promo_id: str, data: PromoCodeWriteSchema)
     p = await PromoCode.objects.filter(uid=promo_uid).afirst()
     if not p:
         raise HttpError(404, "Code promo introuvable.")
+    prev_user_ids = {u.id async for u in p.assigned_users.all()}
     p.code = data.code.strip().upper()
     p.description = data.description
     p.discount_type = data.discount_type
     p.discount_value = data.discount_value
     p.min_order_fcfa = data.min_order_fcfa
     p.max_uses = data.max_uses
+    p.max_uses_per_customer = data.max_uses_per_customer
     p.expires_at = data.expires_at
     p.is_active = data.is_active
     await p.asave()
-    return p
+
+    from django.contrib.auth import get_user_model
+    UserModel = get_user_model()
+    uids = [parse_uuid(uid_str, "Client introuvable.") for uid_str in (data.assigned_user_ids or [])]
+    assigned_users_list = [u async for u in UserModel.objects.filter(uid__in=uids)] if uids else []
+    await p.assigned_users.aset(assigned_users_list)
+    newly_assigned = [u for u in assigned_users_list if u.id not in prev_user_ids]
+    if newly_assigned:
+        for u in newly_assigned:
+            await create_notification(
+                audience="CLIENT",
+                recipient_id=u.id,
+                category="ORDER",
+                title=f"Code privilège personnel : {p.code}",
+                message=f"La Maison ETSLE vous a attribué le code personnel {p.code}. Retrouvez-le dans Mes Coupons & Avoirs.",
+                link="/account/coupons",
+            )
+    await record_audit(
+        request.auth,
+        "PROMO_UPDATED",
+        f"Code promo {p.code} mis à jour ({p.discount_type} {p.discount_value}, actif={p.is_active}, clients={len(assigned_users_list)})",
+        "PromoCode",
+        str(p.uid),
+    )
+    return await _serialize_promo_async(p)
 
 
 @router.delete("/v-ctrl-x9k/promos/{promo_id}", auth=AsyncAdminAuthBearer())
@@ -2633,12 +3207,35 @@ async def toggle_wishlist_item(request, product_id: str):
     return {"wishlisted": True, "product_id": str(product.uid)}
 
 
-# --- DEMANDES DE RETOUR / ÉCHANGE (RMA) ---
-def _serialize_return(r: ReturnRequest) -> dict:
+# --- DEMANDES DE RETOUR / ÉCHANGE, COUPONS AVOIR & RETRAIT EN ARGENT RÉEL (RMA) ---
+def _serialize_return(r: ReturnRequest, promo: Optional[PromoCode] = None) -> dict:
+    coupon_is_used = bool(promo and int(promo.uses_count or 0) > 0)
+    coupon_is_active = bool(promo and promo.is_active and not coupon_is_used)
+    coupon_expires_at = promo.expires_at if promo else None
     return {
         "id": str(r.uid),
         "order_id": str(r.order.uid),
         "order_number": r.order.order_number,
+        "order_item_id": str(r.order_item.uid) if r.order_item_id and getattr(r, "order_item", None) else None,
+        "quantity": int(r.quantity or 1),
+        "item_label": r.item_label or "",
+        "refund_amount_fcfa": int(r.refund_amount_fcfa or 0),
+        "issued_coupon_code": r.issued_coupon_code or "",
+        "coupon_issued_at": r.coupon_issued_at,
+        "coupon_is_used": coupon_is_used,
+        "coupon_is_active": coupon_is_active,
+        "coupon_expires_at": coupon_expires_at,
+        "item_received_in_premises": bool(r.item_received_in_premises),
+        "item_received_at": r.item_received_at,
+        "item_received_by": r.item_received_by or "",
+        "cashout_status": r.cashout_status or ReturnRequest.CashoutStatusChoices.NONE,
+        "cashout_method": r.cashout_method or "",
+        "cashout_account_name": r.cashout_account_name or "",
+        "cashout_account_details": r.cashout_account_details or "",
+        "cashout_requested_at": r.cashout_requested_at,
+        "cashout_processed_at": r.cashout_processed_at,
+        "cashout_transfer_reference": r.cashout_transfer_reference or "",
+        "cashout_admin_note": r.cashout_admin_note or "",
         "customer_name": r.order.full_name,
         "customer_email": r.order.email,
         "request_type": r.request_type,
@@ -2651,6 +3248,94 @@ def _serialize_return(r: ReturnRequest) -> dict:
     }
 
 
+async def _serialize_returns_async(rows: list[ReturnRequest]) -> list[dict]:
+    codes = [r.issued_coupon_code for r in rows if r.issued_coupon_code]
+    promo_map: dict[str, PromoCode] = {}
+    if codes:
+        async for p in PromoCode.objects.filter(code__in=codes):
+            promo_map[p.code] = p
+    return [_serialize_return(r, promo_map.get(r.issued_coupon_code)) for r in rows]
+
+
+async def _serialize_return_async(r: ReturnRequest) -> dict:
+    promo = None
+    if r.issued_coupon_code:
+        promo = await PromoCode.objects.filter(code=r.issued_coupon_code).afirst()
+    return _serialize_return(r, promo)
+
+
+def _issue_return_coupon_sync(ret_uid) -> tuple[ReturnRequest, bool]:
+    """
+    Génère atomiquement et de façon strictement idempotente un Coupon Avoir unique (max_uses=1, FIXED FCFA)
+    lié à une demande de retour validée. Utilisable immédiatement sur tout nouvel achat (Shop, Footwear,
+    Accessoires, Try The Look 360°).
+    """
+    with transaction.atomic():
+        r = (
+            ReturnRequest.objects.select_for_update()
+            .select_related("order", "order_item")
+            .filter(uid=ret_uid)
+            .first()
+        )
+        if not r:
+            raise HttpError(404, "Demande RMA introuvable.")
+        if r.status == ReturnRequest.StatusChoices.REJECTED:
+            raise HttpError(400, "Impossible d'émettre un coupon avoir pour une demande refusée.")
+        if r.issued_coupon_code:
+            return r, False
+
+        amount = int(r.refund_amount_fcfa or 0)
+        if amount <= 0:
+            if r.order_item:
+                amount = int(r.order_item.unit_price_fcfa) * max(1, int(r.quantity or 1))
+            else:
+                amount = int(r.order.subtotal_fcfa or r.order.total_fcfa)
+        if amount <= 0:
+            raise HttpError(400, "Montant de l'avoir nul ou invalide.")
+
+        company_cfg = CompanySettings.get_solo()
+        validity_days = max(7, int(getattr(company_cfg, "coupon_validity_days", 90) or 90))
+
+        # Générer un code unique à forte entropie AVOIR-XXXXXXXX
+        code = ""
+        for _ in range(10):
+            candidate = f"AVOIR-{uuid.uuid4().hex[:8].upper()}"
+            if not PromoCode.objects.filter(code=candidate).exists():
+                code = candidate
+                break
+        if not code:
+            raise HttpError(500, "Impossible de générer un code avoir unique.")
+
+        created_promo = PromoCode.objects.create(
+            code=code,
+            description=f"Avoir retour #{r.order.order_number}" + (f" ({r.item_label})" if r.item_label else ""),
+            discount_type=PromoCode.DiscountTypeChoices.FIXED,
+            discount_value=amount,
+            min_order_fcfa=0,
+            max_uses=1,
+            max_uses_per_customer=1,
+            expires_at=timezone.now() + timedelta(days=validity_days),
+            is_active=True,
+        )
+        if r.user_id:
+            created_promo.assigned_users.add(r.user_id)
+        r.refund_amount_fcfa = amount
+        r.issued_coupon_code = code
+        r.coupon_issued_at = timezone.now()
+        if r.status == ReturnRequest.StatusChoices.PENDING:
+            r.status = ReturnRequest.StatusChoices.APPROVED
+        r.save(
+            update_fields=[
+                "refund_amount_fcfa",
+                "issued_coupon_code",
+                "coupon_issued_at",
+                "status",
+                "updated_at",
+            ]
+        )
+        return r, True
+
+
 @router.post("/orders/{order_number}/return-request", response={201: ReturnRequestOutSchema}, auth=AsyncAuthBearer())
 async def create_return_request(request, order_number: str, data: ReturnRequestCreateSchema):
     order = await Order.objects.filter(order_number=order_number, user_id=request.auth.id).afirst()
@@ -2658,23 +3343,94 @@ async def create_return_request(request, order_number: str, data: ReturnRequestC
         raise HttpError(404, "Commande introuvable dans votre espace client.")
     if order.status != Order.StatusChoices.DELIVERED:
         raise HttpError(400, "Une demande de retour ou d'échange est possible uniquement après livraison.")
-    rma = await ReturnRequest.objects.acreate(
-        order=order,
-        user=request.auth,
-        request_type=data.request_type,
-        reason=data.reason.strip(),
-        desired_size=data.desired_size.strip(),
-        details=data.details.strip(),
-    )
+    if order.payment_status != Order.PaymentStatusChoices.PAID:
+        raise HttpError(400, "Un retour ou coupon avoir ne peut être demandé que sur une commande réglée.")
+    company_cfg = await sync_to_async(CompanySettings.get_solo)()
+    return_window_days = max(1, int(getattr(company_cfg, "return_window_days", 14) or 14))
+    if order.delivered_at and (timezone.now() - order.delivered_at) > timedelta(days=return_window_days):
+        raise HttpError(
+            400,
+            f"Le délai de {return_window_days} jours après livraison pour demander un retour est dépassé.",
+        )
+
+    def _create_rma_atomic():
+        with transaction.atomic():
+            # Verrouillage pessimiste de la commande pour empêcher toute race condition / double demande
+            locked_order = Order.objects.select_for_update().get(id=order.id)
+            active_rmas = ReturnRequest.objects.filter(order_id=locked_order.id).exclude(
+                status=ReturnRequest.StatusChoices.REJECTED
+            )
+
+            # Montant net réellement payé pour les articles (hors frais de port, remise déduite)
+            order_subtotal = max(1, int(locked_order.subtotal_fcfa or locked_order.total_fcfa or 1))
+            net_paid_items = max(0, int(locked_order.subtotal_fcfa or 0) - int(locked_order.discount_fcfa or 0))
+            already_refunded_total = sum(active_rmas.values_list("refund_amount_fcfa", flat=True))
+            remaining_refundable_fcfa = max(0, net_paid_items - int(already_refunded_total))
+
+            order_item = None
+            qty = max(1, int(data.quantity or 1))
+            item_label = "Commande complète"
+            refund_amount = remaining_refundable_fcfa
+
+            if data.order_item_id:
+                if active_rmas.filter(order_item__isnull=True).exists():
+                    raise HttpError(
+                        400,
+                        "Une demande de retour sur la commande complète est déjà en cours.",
+                    )
+                oi_uid = parse_uuid(data.order_item_id, "Article de commande introuvable.")
+                order_item = OrderItem.objects.filter(uid=oi_uid, order_id=locked_order.id).first()
+                if not order_item:
+                    raise HttpError(404, "Cet article n'appartient pas à cette commande.")
+                # Anti-fraude : vérifier que la quantité totale retournée ne dépasse pas la quantité achetée
+                already_requested = sum(
+                    active_rmas.filter(order_item_id=order_item.id).values_list("quantity", flat=True)
+                )
+                remaining_qty = max(0, int(order_item.quantity) - int(already_requested))
+                if remaining_qty <= 0:
+                    raise HttpError(400, "Une demande de retour est déjà enregistrée pour cet article.")
+                if qty > remaining_qty:
+                    raise HttpError(
+                        400,
+                        f"Quantité maximale retournable pour cet article : {remaining_qty}.",
+                    )
+                item_label = f"{order_item.product_name} ({order_item.size} / {order_item.color_name}) × {qty}"
+                raw_item_amount = int(order_item.unit_price_fcfa) * qty
+                # Prorata si un code promo avait été utilisé sur la commande d'origine
+                prorated_amount = int(round(raw_item_amount * (net_paid_items / order_subtotal)))
+                refund_amount = min(remaining_refundable_fcfa, prorated_amount)
+            else:
+                if active_rmas.exists():
+                    raise HttpError(
+                        400,
+                        "Une demande de retour (complète ou sur un article) est déjà en cours pour cette commande.",
+                    )
+
+            rma = ReturnRequest.objects.create(
+                order=locked_order,
+                order_item=order_item,
+                quantity=qty,
+                item_label=item_label[:220],
+                refund_amount_fcfa=refund_amount,
+                user=request.auth,
+                request_type=data.request_type,
+                reason=data.reason.strip(),
+                desired_size=data.desired_size.strip(),
+                details=data.details.strip(),
+            )
+            rma.order = locked_order
+            rma.order_item = order_item
+            return rma
+
+    rma = await sync_to_async(_create_rma_atomic, thread_sensitive=True)()
     await create_notification(
         audience="ADMIN",
         required_permission="orders.manage",
         category="ORDER",
         title=f"Demande {rma.request_type} — #{order.order_number}",
-        message=f"{order.full_name} : {rma.reason}",
-        link="/obsidian-atelier-x9k/orders",
+        message=f"{order.full_name} ({rma.item_label}) : {rma.reason}",
+        link="/obsidian-atelier-x9k/returns",
     )
-    rma.order = order
     r_subj, r_html = render_rma_email(order.order_number, order.full_name, rma.request_type, rma.status, rma.reason)
     fire_and_forget_email(to=order.email, subject=r_subj, html_body=r_html)
     company_cfg = await sync_to_async(CompanySettings.get_solo)()
@@ -2683,11 +3439,12 @@ async def create_return_request(request, order_number: str, data: ReturnRequestC
         for e in (company_cfg.form_recipient_email or os.getenv("ESTLE_TEAM_EMAIL", "estlecotedivoire@gmail.com")).split(",")
         if e.strip()
     ]
-    fire_and_forget_email(
+    send_or_defer_email(
         to=team_emails,
         subject=f"[RMA] {r_subj}",
         html_body=r_html,
         reply_to=order.email,
+        category="TEAM_RMA",
     )
     return 201, _serialize_return(rma)
 
@@ -2699,12 +3456,13 @@ async def list_my_returns(
     offset: int = Query(0, ge=0),
 ):
     start, end = _clamp_pagination(limit, offset)
-    return [
-        _serialize_return(r)
+    rows = [
+        r
         async for r in ReturnRequest.objects.filter(user_id=request.auth.id)
-        .select_related("order")
+        .select_related("order", "order_item")
         .order_by("-created_at")[start:end]
     ]
+    return await _serialize_returns_async(rows)
 
 
 @router.get("/v-ctrl-x9k/returns", response=List[ReturnRequestOutSchema], auth=AsyncAdminAuthBearer())
@@ -2715,34 +3473,448 @@ async def admin_list_returns(
 ):
     require_permission(request.auth, "orders.view")
     start, end = _clamp_pagination(limit, offset)
-    return [
-        _serialize_return(r)
-        async for r in ReturnRequest.objects.filter().select_related("order").order_by("-created_at")[start:end]
+    rows = [
+        r
+        async for r in ReturnRequest.objects.filter()
+        .select_related("order", "order_item")
+        .order_by("-created_at")[start:end]
     ]
+    return await _serialize_returns_async(rows)
 
 
 @router.patch("/v-ctrl-x9k/returns/{return_id}", response=ReturnRequestOutSchema, auth=AsyncAdminAuthBearer())
 async def admin_update_return(request, return_id: str, data: AdminReturnPatchSchema):
     require_permission(request.auth, "orders.manage")
     ret_uid = parse_uuid(return_id, "Demande RMA introuvable.")
-    r = await ReturnRequest.objects.select_related("order").filter(uid=ret_uid).afirst()
+    r = await ReturnRequest.objects.select_related("order", "order_item").filter(uid=ret_uid).afirst()
     if not r:
         raise HttpError(404, "Demande RMA introuvable.")
     r.status = data.status
     r.admin_note = data.admin_note.strip()
     await r.asave(update_fields=["status", "admin_note", "updated_at"])
+
+    coupon_just_issued = False
+    if data.issue_coupon and r.status in (
+        ReturnRequest.StatusChoices.APPROVED,
+        ReturnRequest.StatusChoices.COMPLETED,
+    ):
+        r, coupon_just_issued = await sync_to_async(_issue_return_coupon_sync, thread_sensitive=True)(ret_uid)
+
+    await record_audit(
+        request.auth,
+        "RMA_COUPON_ISSUED" if coupon_just_issued else "RMA_UPDATED",
+        f"RMA #{r.order.order_number} ({r.item_label or 'commande'}) → {r.status}"
+        + (f" | Coupon Avoir émis : {r.issued_coupon_code} ({r.refund_amount_fcfa} FCFA)" if coupon_just_issued else ""),
+        "ReturnRequest",
+        str(r.uid),
+    )
+
+    coupon_msg = (
+        f" Votre code avoir personnel valable 90 jours : {r.issued_coupon_code} ({r.refund_amount_fcfa:,} FCFA).".replace(",", " ")
+        if r.issued_coupon_code
+        else ""
+    )
     if r.user_id:
         await create_notification(
             audience="CLIENT",
             recipient_id=r.user_id,
             category="ORDER",
-            title=f"Retour / Échange #{r.order.order_number} : {r.status}",
-            message=r.admin_note or f"Votre demande est désormais : {r.status}.",
-            link="/account",
+            title=f"Retour #{r.order.order_number} : {r.status}",
+            message=(r.admin_note or f"Votre demande est désormais : {r.status}.") + coupon_msg,
+            link="/returns",
         )
-    r_subj, r_html = render_rma_email(r.order.order_number, r.order.full_name, r.request_type, r.status, r.admin_note)
+    r_subj, r_html = render_rma_email(
+        r.order.order_number,
+        r.order.full_name,
+        r.request_type,
+        r.status,
+        (r.admin_note or "") + coupon_msg,
+    )
     fire_and_forget_email(to=r.order.email, subject=r_subj, html_body=r_html)
-    return _serialize_return(r)
+    return await _serialize_return_async(r)
+
+
+@router.post("/v-ctrl-x9k/returns/{return_id}/issue-coupon", response=ReturnRequestOutSchema, auth=AsyncAdminAuthBearer())
+async def admin_issue_return_coupon(request, return_id: str):
+    """Émet un Coupon Avoir sécurisé à usage unique (AVOIR-XXXXXXXX) pour une demande de retour."""
+    require_permission(request.auth, "orders.manage")
+    ret_uid = parse_uuid(return_id, "Demande RMA introuvable.")
+    r, created = await sync_to_async(_issue_return_coupon_sync, thread_sensitive=True)(ret_uid)
+    if created:
+        company_cfg = await sync_to_async(CompanySettings.get_solo)()
+        validity_days = max(7, int(getattr(company_cfg, "coupon_validity_days", 90) or 90))
+        await record_audit(
+            request.auth,
+            "RMA_COUPON_ISSUED",
+            f"Coupon Avoir {r.issued_coupon_code} ({r.refund_amount_fcfa} FCFA) émis pour retour #{r.order.order_number}",
+            "ReturnRequest",
+            str(r.uid),
+        )
+        msg = (
+            f"Votre retour pour « {r.item_label or r.order.order_number} » est validé. "
+            f"Utilisez votre code avoir personnel {r.issued_coupon_code} ({r.refund_amount_fcfa:,} FCFA, valable {validity_days} jours) "
+            f"lors de votre prochain achat ou demandez sa conversion en argent réel depuis votre espace Retours."
+        ).replace(",", " ")
+        if r.user_id:
+            await create_notification(
+                audience="CLIENT",
+                recipient_id=r.user_id,
+                category="ORDER",
+                title=f"Coupon Avoir disponible : {r.issued_coupon_code}",
+                message=msg,
+                link="/returns",
+            )
+        r_subj, r_html = render_rma_email(
+            r.order.order_number,
+            r.order.full_name,
+            r.request_type,
+            r.status,
+            msg,
+        )
+        fire_and_forget_email(to=r.order.email, subject=r_subj, html_body=r_html)
+    return await _serialize_return_async(r)
+
+
+@router.post("/v-ctrl-x9k/returns/{return_id}/mark-received", response=ReturnRequestOutSchema, auth=AsyncAdminAuthBearer())
+async def admin_mark_return_received(
+    request,
+    return_id: str,
+):
+    """
+    Coche l'article retourné comme physiquement récupéré dans nos locaux, remet optionnellement
+    l'article en stock (restock_item=True par défaut) et déclenche AUTOMATIQUEMENT et de façon
+    atomique l'émission du Coupon Avoir d'une valeur égale à l'article.
+    """
+    import json
+
+    require_permission(request.auth, "orders.manage")
+    ret_uid = parse_uuid(return_id, "Demande RMA introuvable.")
+    actor_email = getattr(request.auth, "email", "") or "admin"
+    should_restock = True
+    should_notify_alerts = True
+    if request.body:
+        try:
+            payload = json.loads(request.body.decode("utf-8"))
+            if isinstance(payload, dict):
+                if "restock_item" in payload:
+                    should_restock = bool(payload["restock_item"])
+                if "notify_alerts" in payload:
+                    should_notify_alerts = bool(payload["notify_alerts"])
+        except Exception:
+            pass
+
+    def _mark_received_and_issue_sync():
+        restocked_qty = 0
+        notified_alerts = 0
+        with transaction.atomic():
+            r = (
+                ReturnRequest.objects.select_for_update()
+                .select_related("order", "order_item", "order_item__variant", "order_item__product")
+                .filter(uid=ret_uid)
+                .first()
+            )
+            if not r:
+                raise HttpError(404, "Demande RMA introuvable.")
+            if r.status == ReturnRequest.StatusChoices.REJECTED:
+                raise HttpError(400, "Impossible de réceptionner un retour refusé.")
+            was_received = bool(r.item_received_in_premises)
+            if not was_received:
+                r.item_received_in_premises = True
+                r.item_received_at = timezone.now()
+                r.item_received_by = actor_email[:150]
+                if r.status == ReturnRequest.StatusChoices.PENDING:
+                    r.status = ReturnRequest.StatusChoices.APPROVED
+                r.save(
+                    update_fields=[
+                        "item_received_in_premises",
+                        "item_received_at",
+                        "item_received_by",
+                        "status",
+                        "updated_at",
+                    ]
+                )
+                # Réintégration automatique en stock (optionnelle, idempotente uniquement lors de la 1ère réception)
+                if should_restock and r.order_item and r.order_item.variant_id:
+                    v = ProductVariant.objects.select_for_update().select_related("product").filter(
+                        id=r.order_item.variant_id
+                    ).first()
+                    if v:
+                        prev_s = int(v.stock)
+                        qty_add = max(1, int(r.quantity or 1))
+                        v.stock = prev_s + qty_add
+                        v.save(update_fields=["stock"])
+                        restocked_qty = qty_add
+                        if prev_s == 0 and v.stock > 0 and should_notify_alerts:
+                            notified_alerts = _trigger_stock_alerts_sync(
+                                v.product_id, v.product.name, v.product.slug, v.size, new_stock=v.stock
+                            )
+        # Émission automatique idempotente du coupon avoir dès réception physique en locaux
+        r_after, coupon_created = _issue_return_coupon_sync(ret_uid)
+        return r_after, (not was_received), coupon_created, restocked_qty, notified_alerts
+
+    r, newly_received, coupon_created, restocked_qty, notified_alerts = await sync_to_async(
+        _mark_received_and_issue_sync, thread_sensitive=True
+    )()
+    if newly_received or coupon_created:
+        company_cfg = await sync_to_async(CompanySettings.get_solo)()
+        validity_days = max(7, int(getattr(company_cfg, "coupon_validity_days", 90) or 90))
+        cashout_days = max(1, int(getattr(company_cfg, "coupon_cashout_processing_days", 3) or 3))
+        await record_audit(
+            request.auth,
+            "RMA_RECEIVED_AND_COUPON_ISSUED",
+            f"Article réceptionné dans nos locaux pour #{r.order.order_number} ({r.item_label or 'commande'}) → "
+            f"Coupon Avoir {r.issued_coupon_code} ({r.refund_amount_fcfa} FCFA) émis automatiquement"
+            + (f" | Remis en stock (+{restocked_qty})" if restocked_qty else "")
+            + (f" | {notified_alerts} alerte(s) stock notifiée(s)" if notified_alerts else ""),
+            "ReturnRequest",
+            str(r.uid),
+        )
+        msg = (
+            f"Votre article retourné (« {r.item_label or r.order.order_number} ») a bien été récupéré dans nos locaux. "
+            f"Votre Coupon Avoir personnel {r.issued_coupon_code} d'une valeur de {r.refund_amount_fcfa:,} FCFA "
+            f"(valable {validity_days} jours) est actif dès maintenant. Vous pouvez l'utiliser sur un nouvel achat ou "
+            f"demander son versement en argent réel (traitement sous {cashout_days} jours ouvrés) depuis votre espace Retours."
+        ).replace(",", " ")
+        if r.user_id:
+            await create_notification(
+                audience="CLIENT",
+                recipient_id=r.user_id,
+                category="ORDER",
+                title=f"Colis reçu • Coupon Avoir {r.issued_coupon_code} émis",
+                message=msg,
+                link="/returns",
+            )
+        r_subj, r_html = render_rma_email(
+            r.order.order_number,
+            r.order.full_name,
+            r.request_type,
+            r.status,
+            msg,
+        )
+        fire_and_forget_email(to=r.order.email, subject=r_subj, html_body=r_html)
+    return await _serialize_return_async(r)
+
+
+@router.post("/orders/my/returns/{return_id}/request-cashout", response=ReturnRequestOutSchema, auth=AsyncAuthBearer())
+async def client_request_coupon_cashout(request, return_id: str, data: ReturnCashoutRequestSchema):
+    """
+    Permet au client de réclamer le montant de son Coupon Avoir en argent réel.
+    Sécurité anti-double-dépense : verrouillage pessimiste sur ReturnRequest + PromoCode,
+    vérification que le coupon n'a jamais été utilisé, et désactivation IMMÉDIATE du coupon.
+    """
+    ret_uid = parse_uuid(return_id, "Demande RMA introuvable.")
+    user_id = request.auth.id
+
+    def _request_cashout_atomic() -> ReturnRequest:
+        with transaction.atomic():
+            r = (
+                ReturnRequest.objects.select_for_update()
+                .select_related("order", "order_item")
+                .filter(uid=ret_uid, user_id=user_id)
+                .first()
+            )
+            if not r:
+                raise HttpError(404, "Demande de retour introuvable dans votre espace client.")
+            if not r.issued_coupon_code:
+                raise HttpError(
+                    400,
+                    "Aucun coupon avoir n'a encore été émis pour ce retour. L'article doit d'abord être réceptionné dans nos locaux.",
+                )
+            if r.cashout_status in (
+                ReturnRequest.CashoutStatusChoices.REQUESTED,
+                ReturnRequest.CashoutStatusChoices.APPROVED,
+                ReturnRequest.CashoutStatusChoices.TRANSFERRED,
+            ):
+                raise HttpError(400, "Une demande de retrait en argent réel est déjà en cours ou effectuée pour ce coupon.")
+
+            promo = PromoCode.objects.select_for_update().filter(code=r.issued_coupon_code).first()
+            if not promo:
+                raise HttpError(400, "Le coupon avoir associé est introuvable.")
+            if int(promo.uses_count or 0) > 0:
+                raise HttpError(
+                    400,
+                    "Ce coupon avoir a déjà été utilisé sur une commande et ne peut plus être converti en argent réel.",
+                )
+            if not promo.is_active:
+                raise HttpError(400, "Ce coupon avoir n'est plus actif et ne peut pas être converti.")
+            if promo.expires_at and promo.expires_at < timezone.now():
+                raise HttpError(400, "Ce coupon avoir a expiré.")
+
+            # Anti-double-dépense : désactiver IMMÉDIATEMENT le coupon dès le dépôt de la demande de retrait
+            promo.is_active = False
+            promo.save(update_fields=["is_active"])
+
+            r.cashout_status = ReturnRequest.CashoutStatusChoices.REQUESTED
+            r.cashout_method = data.cashout_method.strip().upper()
+            r.cashout_account_name = data.cashout_account_name.strip()
+            r.cashout_account_details = data.cashout_account_details.strip()
+            r.cashout_requested_at = timezone.now()
+            r.cashout_admin_note = ""
+            r.save(
+                update_fields=[
+                    "cashout_status",
+                    "cashout_method",
+                    "cashout_account_name",
+                    "cashout_account_details",
+                    "cashout_requested_at",
+                    "cashout_admin_note",
+                    "updated_at",
+                ]
+            )
+            return r
+
+    r = await sync_to_async(_request_cashout_atomic, thread_sensitive=True)()
+    company_cfg = await sync_to_async(CompanySettings.get_solo)()
+    cashout_days = max(1, int(getattr(company_cfg, "coupon_cashout_processing_days", 3) or 3))
+
+    await create_notification(
+        audience="ADMIN",
+        required_permission="orders.manage",
+        category="ORDER",
+        title=f"Demande de retrait argent réel — {r.issued_coupon_code}",
+        message=(
+            f"{r.order.full_name} demande le transfert de {r.refund_amount_fcfa:,} FCFA "
+            f"via {r.cashout_method} ({r.cashout_account_details}). Coupon {r.issued_coupon_code} gelé."
+        ).replace(",", " "),
+        link="/obsidian-atelier-x9k/returns",
+    )
+    await record_audit(
+        request.auth,
+        "RMA_CASHOUT_REQUESTED",
+        f"Demande de retrait {r.refund_amount_fcfa} FCFA sur coupon {r.issued_coupon_code} "
+        f"({r.cashout_method}: {r.cashout_account_details}). Coupon gelé anti-double-dépense.",
+        "ReturnRequest",
+        str(r.uid),
+    )
+    msg = (
+        f"Votre demande de transfert en argent réel de {r.refund_amount_fcfa:,} FCFA "
+        f"(via {r.cashout_method} — {r.cashout_account_details}) est enregistrée. "
+        f"Votre coupon {r.issued_coupon_code} a été gelé par sécurité. "
+        f"Délai estimé de traitement : {cashout_days} jours ouvrés."
+    ).replace(",", " ")
+    r_subj, r_html = render_rma_email(
+        r.order.order_number,
+        r.order.full_name,
+        "RETRAIT ARGENT RÉEL",
+        "REQUESTED",
+        msg,
+    )
+    fire_and_forget_email(to=r.order.email, subject=r_subj, html_body=r_html)
+    return await _serialize_return_async(r)
+
+
+@router.patch("/v-ctrl-x9k/returns/{return_id}/cashout", response=ReturnRequestOutSchema, auth=AsyncAdminAuthBearer())
+async def admin_process_coupon_cashout(request, return_id: str, data: AdminReturnCashoutPatchSchema):
+    """
+    Gère la demande de retrait en argent réel côté administration (APPROVED → TRANSFERRED ou REJECTED).
+    Si REJECTED, réactive automatiquement le coupon avoir (si jamais utilisé) afin que le client ne perde rien.
+    """
+    require_permission(request.auth, "orders.manage")
+    ret_uid = parse_uuid(return_id, "Demande RMA introuvable.")
+
+    def _process_cashout_atomic() -> ReturnRequest:
+        with transaction.atomic():
+            r = (
+                ReturnRequest.objects.select_for_update()
+                .select_related("order", "order_item")
+                .filter(uid=ret_uid)
+                .first()
+            )
+            if not r:
+                raise HttpError(404, "Demande RMA introuvable.")
+            if r.cashout_status == ReturnRequest.CashoutStatusChoices.NONE:
+                raise HttpError(400, "Aucune demande de retrait en argent réel n'a été soumise par le client.")
+            if r.cashout_status == ReturnRequest.CashoutStatusChoices.TRANSFERRED:
+                raise HttpError(400, "Ce transfert a déjà été marqué comme effectué.")
+
+            next_status = data.cashout_status
+            if next_status == ReturnRequest.CashoutStatusChoices.TRANSFERRED and not data.cashout_transfer_reference.strip():
+                raise HttpError(400, "Veuillez saisir la référence de virement / transaction pour clôturer le transfert.")
+
+            promo = (
+                PromoCode.objects.select_for_update().filter(code=r.issued_coupon_code).first()
+                if r.issued_coupon_code
+                else None
+            )
+
+            r.cashout_status = next_status
+            r.cashout_admin_note = data.cashout_admin_note.strip()
+            if data.cashout_transfer_reference.strip():
+                r.cashout_transfer_reference = data.cashout_transfer_reference.strip()
+
+            if next_status == ReturnRequest.CashoutStatusChoices.TRANSFERRED:
+                r.cashout_processed_at = timezone.now()
+                r.status = ReturnRequest.StatusChoices.COMPLETED
+                if promo and promo.is_active:
+                    promo.is_active = False
+                    promo.save(update_fields=["is_active"])
+            elif next_status == ReturnRequest.CashoutStatusChoices.REJECTED:
+                r.cashout_processed_at = timezone.now()
+                # Réactiver automatiquement le coupon si jamais utilisé afin que le client conserve son avoir
+                if promo and int(promo.uses_count or 0) == 0:
+                    promo.is_active = True
+                    promo.save(update_fields=["is_active"])
+
+            r.save(
+                update_fields=[
+                    "cashout_status",
+                    "cashout_transfer_reference",
+                    "cashout_admin_note",
+                    "cashout_processed_at",
+                    "status",
+                    "updated_at",
+                ]
+            )
+            return r
+
+    r = await sync_to_async(_process_cashout_atomic, thread_sensitive=True)()
+    await record_audit(
+        request.auth,
+        f"RMA_CASHOUT_{r.cashout_status}",
+        f"Retrait {r.refund_amount_fcfa} FCFA ({r.issued_coupon_code}) → {r.cashout_status}"
+        + (f" | Réf: {r.cashout_transfer_reference}" if r.cashout_transfer_reference else "")
+        + (f" | Note: {r.cashout_admin_note}" if r.cashout_admin_note else ""),
+        "ReturnRequest",
+        str(r.uid),
+    )
+
+    if r.cashout_status == ReturnRequest.CashoutStatusChoices.TRANSFERRED:
+        msg = (
+            f"Votre transfert de {r.refund_amount_fcfa:,} FCFA via {r.cashout_method} "
+            f"({r.cashout_account_details}) a été effectué ! Référence : {r.cashout_transfer_reference}."
+        ).replace(",", " ")
+        title = f"Transfert effectué : {r.refund_amount_fcfa:,} FCFA".replace(",", " ")
+    elif r.cashout_status == ReturnRequest.CashoutStatusChoices.APPROVED:
+        msg = (
+            f"Votre demande de retrait de {r.refund_amount_fcfa:,} FCFA ({r.cashout_method}) "
+            f"est validée et en cours de virement."
+        ).replace(",", " ")
+        title = "Demande de retrait validée"
+    else:
+        msg = (
+            f"Votre demande de retrait n'a pas pu aboutir ({r.cashout_admin_note or 'coordonnées à vérifier'}). "
+            f"Votre Coupon Avoir {r.issued_coupon_code} a été réactivé automatiquement."
+        )
+        title = f"Retrait refusé • Coupon {r.issued_coupon_code} réactivé"
+
+    if r.user_id:
+        await create_notification(
+            audience="CLIENT",
+            recipient_id=r.user_id,
+            category="ORDER",
+            title=title,
+            message=msg,
+            link="/returns",
+        )
+    r_subj, r_html = render_rma_email(
+        r.order.order_number,
+        r.order.full_name,
+        "RETRAIT ARGENT RÉEL",
+        r.cashout_status,
+        msg,
+    )
+    fire_and_forget_email(to=r.order.email, subject=r_subj, html_body=r_html)
+    return await _serialize_return_async(r)
 
 
 # --- ALERTES RETOUR EN STOCK ---
@@ -2752,15 +3924,17 @@ async def create_stock_alert(request, data: StockAlertCreateSchema):
     product = await Product.objects.filter(uid=prod_uid, is_active=True).only("id", "name").afirst()
     if not product:
         raise HttpError(404, "Produit introuvable.")
-    await StockAlert.objects.acreate(
+    clean_size = data.size.strip()
+    clean_email = data.email.strip().lower()
+    await StockAlert.objects.aget_or_create(
         product_id=product.id,
-        size=data.size.strip(),
-        email=data.email.strip().lower(),
-        phone=data.phone.strip(),
+        size=clean_size,
+        email=clean_email,
+        notified=False,
+        defaults={"phone": data.phone.strip()},
     )
-    s_subj, s_html = render_stock_alert_email(product.name, data.size.strip())
-    fire_and_forget_email(to=data.email.strip().lower(), subject=s_subj, html_body=s_html)
-    return 201, {"ok": True, "message": "Vous serez prévenu dès le retour en stock de cette pièce."}
+    # Pas d'e-mail de confirmation à l'inscription : l'alerte sera envoyée uniquement lors du retour en stock réel
+    return 201, {"ok": True, "message": "Vous serez prévenu par e-mail dès le retour en stock de cette pièce."}
 
 
 # --- NEWSLETTER / CLUB PRIVÉ ---
@@ -2775,9 +3949,9 @@ async def subscribe_newsletter(request, data: NewsletterSubscribeSchema):
         sub.is_active = True
         await sub.asave(update_fields=["is_active"])
     if created:
-        site_url = os.getenv("FRONTEND_URL", "http://localhost:3000").rstrip("/")
+        site_url = resolve_public_site_url(request)
         n_subj, n_html = render_newsletter_welcome_email(site_url)
-        fire_and_forget_email(to=email, subject=n_subj, html_body=n_html)
+        send_or_defer_email(to=email, subject=n_subj, html_body=n_html, category="NEWSLETTER")
     return 201, {
         "ok": True,
         "already_subscribed": not created,
@@ -2847,6 +4021,19 @@ def _serialize_media(m: Media, usage_count: int = 0) -> dict:
     }
 
 
+DEFAULT_MEDIA_FOLDERS = (
+    "produits/vetements",
+    "produits/footwear",
+    "produits/accessoires",
+    "collections",
+    "looks",
+    "editorial",
+    "drops",
+    "news",
+    "general",
+)
+
+
 async def _list_media_folders_with_counts() -> List[dict]:
     def _query():
         counts = dict(
@@ -2857,7 +4044,8 @@ async def _list_media_folders_with_counts() -> List[dict]:
         folder_names = set(counts.keys())
         for name in MediaFolder.objects.values_list("nom", flat=True):
             folder_names.add(name)
-        folder_names.add("general")
+        for default_name in DEFAULT_MEDIA_FOLDERS:
+            folder_names.add(default_name)
         return [{"nom": name, "count": counts.get(name, 0)} for name in sorted(folder_names)]
 
     return await sync_to_async(_query)()
@@ -3082,7 +4270,7 @@ async def admin_upload_image(
     file: UploadedFile = File(...),
     dossier: str = Form("general"),
 ):
-    _require_media_read(request.auth)
+    _require_media_write(request.auth)
     content = file.read()
     orig_name = Path(file.name or "image.webp").name
     clean_folder = sanitize_folder(dossier)
@@ -3101,6 +4289,13 @@ async def admin_upload_image(
         dossier=uploaded["dossier"],
         taille_octets=uploaded["taille_octets"],
         type_mime=uploaded["type_mime"],
+    )
+    await record_audit(
+        request.auth,
+        "MEDIA_UPLOADED",
+        f"Image importée : {media_obj.chemin_relatif}",
+        "Media",
+        str(media_obj.uid),
     )
     return {
         "id": str(media_obj.uid),
@@ -3200,42 +4395,59 @@ async def jeko_payment_webhook(request):
     ).lower().strip()
 
     if order_number:
-        order = await Order.objects.filter(order_number=order_number).afirst()
-        if order:
-            # Idempotence : une commande déjà payée ne peut jamais être rétrogradée
-            if order.payment_status == Order.PaymentStatusChoices.PAID:
-                return {"received": True}
+        is_success = status_val in ("success", "succeeded", "completed", "paid", "complete") or (
+            event_name.endswith(".succeeded") or event_name.endswith(".completed")
+        )
+        is_failed = status_val in ("failed", "cancelled", "canceled", "expired", "rejected") or (
+            event_name.endswith(".failed") or event_name.endswith(".cancelled")
+        )
+        raw_currency = str(data.get("currency") or payload.get("currency") or "").upper().strip()
+        raw_amount_cents = data.get("amountCents")
+        if raw_amount_cents is None:
+            raw_amount_cents = payload.get("amountCents")
 
-            # Vérification stricte de la devise et du montant si présents dans le payload Jèko
-            raw_currency = str(data.get("currency") or payload.get("currency") or "").upper().strip()
-            if raw_currency and raw_currency != "XOF":
-                raise HttpError(400, "Devise Jèko incohérente.")
+        def _apply_jeko_update():
+            with transaction.atomic():
+                order = (
+                    Order.objects.select_for_update()
+                    .filter(order_number=order_number)
+                    .first()
+                )
+                if not order:
+                    return None, None
+                if order.payment_status == Order.PaymentStatusChoices.PAID:
+                    return order, "ALREADY_PAID"
+                if is_success:
+                    if raw_currency != "XOF":
+                        raise HttpError(400, "Devise Jèko XOF requise.")
+                    if raw_amount_cents is None:
+                        raise HttpError(400, "Montant Jèko (amountCents) requis.")
+                    try:
+                        paid_cents = int(raw_amount_cents)
+                    except (ValueError, TypeError):
+                        raise HttpError(400, "Montant Jèko invalide.")
+                    if paid_cents < int(order.total_fcfa) * 100:
+                        raise HttpError(400, "Montant Jèko inférieur au total de la commande.")
+                    order.payment_status = Order.PaymentStatusChoices.PAID
+                    if order.status == Order.StatusChoices.PENDING:
+                        order.status = Order.StatusChoices.CONFIRMED
+                    order.save(update_fields=["payment_status", "status"])
+                    return order, "PAID"
+                if is_failed and order.payment_status == Order.PaymentStatusChoices.PENDING:
+                    order.payment_status = Order.PaymentStatusChoices.FAILED
+                    order.save(update_fields=["payment_status"])
+                    return order, "FAILED"
+                return order, None
 
-            raw_amount_cents = data.get("amountCents")
-            if raw_amount_cents is None:
-                raw_amount_cents = payload.get("amountCents")
-            if raw_amount_cents is not None:
-                try:
-                    paid_cents = int(raw_amount_cents)
-                except (ValueError, TypeError):
-                    raise HttpError(400, "Montant Jèko invalide.")
-                if paid_cents < int(order.total_fcfa) * 100:
-                    raise HttpError(400, "Montant Jèko inférieur au total de la commande.")
-
-            is_success = status_val in ("success", "succeeded", "completed", "paid", "complete") or (
-                event_name.endswith(".succeeded") or event_name.endswith(".completed")
+        updated_order, outcome = await sync_to_async(_apply_jeko_update, thread_sensitive=True)()
+        if updated_order and outcome in ("PAID", "FAILED"):
+            await record_audit(
+                None,
+                f"JEKO_WEBHOOK_{outcome}",
+                f"Webhook Jèko {outcome} pour commande #{updated_order.order_number}",
+                "Order",
+                str(updated_order.uid),
             )
-            is_failed = status_val in ("failed", "cancelled", "canceled", "expired", "rejected") or (
-                event_name.endswith(".failed") or event_name.endswith(".cancelled")
-            )
-            if is_success:
-                order.payment_status = Order.PaymentStatusChoices.PAID
-                if order.status == Order.StatusChoices.PENDING:
-                    order.status = Order.StatusChoices.CONFIRMED
-                await order.asave(update_fields=["payment_status", "status"])
-            elif is_failed and order.payment_status == Order.PaymentStatusChoices.PENDING:
-                order.payment_status = Order.PaymentStatusChoices.FAILED
-                await order.asave(update_fields=["payment_status"])
 
     return {"received": True}
 
@@ -3292,15 +4504,28 @@ async def admin_update_company_settings(request, data: CompanySettingsWriteSchem
         obj.instagram_url = data.instagram_url.strip()
         obj.tiktok_handle = data.tiktok_handle.strip()
         obj.tiktok_url = data.tiktok_url.strip()
+        obj.facebook_url = data.facebook_url.strip()
+        obj.x_url = data.x_url.strip()
+        obj.youtube_url = data.youtube_url.strip()
+        obj.snapchat_url = data.snapchat_url.strip()
+        obj.linkedin_url = data.linkedin_url.strip()
         obj.shipping_free_threshold_fcfa = max(0, int(data.shipping_free_threshold_fcfa))
         obj.shipping_abidjan_center_fcfa = max(0, int(data.shipping_abidjan_center_fcfa))
         obj.shipping_abidjan_periphery_fcfa = max(0, int(data.shipping_abidjan_periphery_fcfa))
         obj.shipping_interior_fcfa = max(0, int(data.shipping_interior_fcfa))
+        obj.shipping_international_fcfa = max(0, int(data.shipping_international_fcfa))
+        obj.shipping_international_free_threshold_fcfa = max(
+            0, int(data.shipping_international_free_threshold_fcfa)
+        )
         obj.shipping_periphery_communes = ",".join(
             c.strip().lower()
             for c in (data.shipping_periphery_communes or "").split(",")
             if c.strip()
         )
+        obj.return_window_days = max(1, int(data.return_window_days))
+        obj.return_coupon_delay_hours = max(1, int(data.return_coupon_delay_hours))
+        obj.coupon_validity_days = max(7, int(data.coupon_validity_days))
+        obj.coupon_cashout_processing_days = max(1, int(data.coupon_cashout_processing_days))
         obj.save()
         return obj
 
@@ -3499,9 +4724,9 @@ async def subscribe_to_drop(request, drop_id: str, data: DropSubscribeSchema):
         sub.phone = data.phone.strip()
         await sub.asave(update_fields=["phone"])
 
-    site_url = os.getenv("FRONTEND_URL", "http://localhost:3000").rstrip("/")
+    site_url = resolve_public_site_url(request)
     subj, html_body = render_drop_alert_email(drop.title, drop.code, site_url)
-    fire_and_forget_email(to=email, subject=subj, html_body=html_body)
+    send_or_defer_email(to=email, subject=subj, html_body=html_body, category="DROP")
 
     total = await DropSubscriber.objects.filter(drop_id=drop.id).acount()
     return 201, {
@@ -3631,15 +4856,21 @@ async def admin_delete_drop(request, drop_id: str):
     response=List[DropSubscriberOutSchema],
     auth=AsyncAdminAuthBearer(),
 )
-async def admin_list_drop_subscribers(request, drop_id: str):
+async def admin_list_drop_subscribers(
+    request, drop_id: str, limit: int = 200, offset: int = 0
+):
     require_permission(request.auth, "drops.manage")
     drop_uid = parse_uuid(drop_id, "Drop introuvable.")
     d = await DropEvent.objects.filter(uid=drop_uid).afirst()
     if not d:
         raise HttpError(404, "Drop introuvable.")
+    safe_limit = max(1, min(int(limit), 500))
+    safe_offset = max(0, int(offset))
     return [
         s
-        async for s in DropSubscriber.objects.filter(drop_id=d.id).order_by("-created_at")
+        async for s in DropSubscriber.objects.filter(drop_id=d.id).order_by(
+            "-created_at"
+        )[safe_offset : safe_offset + safe_limit]
     ]
 
 
@@ -4231,26 +5462,155 @@ async def admin_list_stock_alerts(
 
     @sync_to_async
     def _fetch():
-        qs = (
+        alerts = list(
             StockAlert.objects.select_related("product")
             .order_by("notified", "-created_at")[start:end]
         )
-        return [
-            {
-                "id": str(a.uid),
-                "product_id": str(a.product.uid),
-                "product_name": a.product.name,
-                "product_slug": a.product.slug,
-                "size": a.size or "ALL",
-                "email": a.email,
-                "phone": a.phone or "",
-                "notified": bool(a.notified),
-                "created_at": a.created_at.isoformat(),
-            }
-            for a in qs
-        ]
+        prod_ids = {a.product_id for a in alerts}
+        variant_rows = ProductVariant.objects.filter(product_id__in=prod_ids).values_list(
+            "product_id", "size", "stock"
+        )
+        stock_by_prod_size: dict[tuple[int, str], int] = {}
+        stock_by_prod_total: dict[int, int] = {}
+        for pid, sz, st in variant_rows:
+            sz_key = (sz or "").strip().lower()
+            st_val = int(st or 0)
+            stock_by_prod_size[(pid, sz_key)] = stock_by_prod_size.get((pid, sz_key), 0) + st_val
+            stock_by_prod_total[pid] = stock_by_prod_total.get(pid, 0) + st_val
+
+        out = []
+        for a in alerts:
+            req_sz = (a.size or "").strip().lower()
+            if not req_sz or req_sz == "all":
+                avail = stock_by_prod_total.get(a.product_id, 0)
+            else:
+                avail = stock_by_prod_size.get((a.product_id, req_sz), 0)
+            out.append(
+                {
+                    "id": str(a.uid),
+                    "product_id": str(a.product.uid),
+                    "product_name": a.product.name,
+                    "product_slug": a.product.slug,
+                    "size": a.size or "ALL",
+                    "email": a.email,
+                    "phone": a.phone or "",
+                    "notified": bool(a.notified),
+                    "in_stock": bool(a.product.is_active and avail > 0),
+                    "available_stock": avail,
+                    "created_at": a.created_at.isoformat(),
+                }
+            )
+        return out
 
     return await _fetch()
+
+
+@router.post("/v-ctrl-x9k/stock-alerts/dispatch", auth=AsyncAdminAuthBearer())
+async def admin_dispatch_stock_alerts_wave(request):
+    """
+    Envoie par vague contrôlée (FIFO) les alertes StockAlert en attente dont le produit/taille est
+    actuellement en stock (stock > 0), afin de notifier 100 % de la liste d'attente sans dépasser
+    le quota journalier Brevo.
+    """
+    import json
+
+    require_permission(request.auth, "products.manage")
+    batch_size = 30
+    if request.body:
+        try:
+            payload = json.loads(request.body.decode("utf-8"))
+            if isinstance(payload, dict) and "batch_size" in payload:
+                batch_size = int(payload["batch_size"] or 0)
+        except Exception:
+            batch_size = 30
+
+    effective_limit = 250 if batch_size <= 0 else min(max(1, batch_size), 250)
+
+    def _dispatch_sync():
+        with transaction.atomic():
+            pending_all = list(
+                StockAlert.objects.select_for_update()
+                .select_related("product")
+                .filter(notified=False, product__is_active=True)
+                .order_by("created_at", "id")
+            )
+            if not pending_all:
+                return [], 0, 0
+
+            prod_ids = {a.product_id for a in pending_all}
+            in_stock_rows = ProductVariant.objects.filter(
+                product_id__in=prod_ids, stock__gt=0
+            ).values_list("product_id", "size")
+
+            in_stock_by_prod: dict[int, set[str]] = {}
+            for pid, sz in in_stock_rows:
+                in_stock_by_prod.setdefault(pid, set()).add((sz or "").strip().lower())
+
+            eligible: list[StockAlert] = []
+            skipped_oos = 0
+            for a in pending_all:
+                avail_sizes = in_stock_by_prod.get(a.product_id, set())
+                req_size = (a.size or "").strip().lower()
+                if not avail_sizes:
+                    skipped_oos += 1
+                    continue
+                if not req_size or req_size == "all" or req_size in avail_sizes:
+                    eligible.append(a)
+                else:
+                    skipped_oos += 1
+
+            to_send = eligible[:effective_limit]
+            total_eligible = len(eligible)
+            return to_send, total_eligible, skipped_oos
+
+    to_send, total_eligible, skipped_oos = await sync_to_async(
+        _dispatch_sync, thread_sensitive=True
+    )()
+
+    site_url = resolve_public_site_url(request)
+    sent_count = 0
+    stopped_early = False
+    last_error = ""
+    for alert in to_send:
+        product_url = f"{site_url}/product/{alert.product.slug}"
+        size_label = (alert.size or "").strip()
+        subject, html_body = render_back_in_stock_email(
+            alert.product.name, product_url, size=size_label
+        )
+        delivery = await send_brevo_email(
+            to=alert.email,
+            subject=subject,
+            html_body=html_body,
+            queue_on_failure=False,
+            category="STOCK_ALERT",
+        )
+        if delivery.get("delivered"):
+            await StockAlert.objects.filter(id=alert.id).aupdate(notified=True)
+            sent_count += 1
+        else:
+            stopped_early = True
+            last_error = str(delivery.get("error") or "Envoi temporairement indisponible")
+            break
+
+    remaining_eligible = max(0, total_eligible - sent_count)
+    if sent_count > 0:
+        await record_audit(
+            request.auth,
+            "STOCK_ALERTS_WAVE_DISPATCHED",
+            f"Vague alertes stock envoyée : {sent_count} client(s) notifié(s), "
+            f"{remaining_eligible} éligible(s) restant(s), {skipped_oos} en rupture"
+            + (" (arrêt anticipé sur limite SMTP)" if stopped_early else ""),
+            "StockAlert",
+            "WAVE",
+        )
+
+    return {
+        "sent_count": sent_count,
+        "remaining_eligible_count": remaining_eligible,
+        "skipped_out_of_stock_count": skipped_oos,
+        "stopped_early": stopped_early,
+        "last_error": last_error,
+    }
 
 
 @router.patch("/v-ctrl-x9k/stock-alerts/{alert_id}/notify", auth=AsyncAdminAuthBearer())
@@ -4260,16 +5620,162 @@ async def admin_mark_stock_alert_notified(request, alert_id: str):
     alert = await StockAlert.objects.select_related("product").filter(uid=alert_uid).afirst()
     if not alert:
         raise HttpError(404, "Alerte stock introuvable.")
+
+    req_size = (alert.size or "").strip()
+    qs_var = ProductVariant.objects.filter(product_id=alert.product_id, stock__gt=0)
+    if req_size and req_size.upper() != "ALL":
+        qs_var = qs_var.filter(size__iexact=req_size)
+    has_stock = await qs_var.aexists()
+    if not has_stock:
+        raise HttpError(
+            400,
+            "Impossible d'envoyer la notification : cette pièce/taille est encore en rupture de stock.",
+        )
+
+    site_url = resolve_public_site_url(request)
+    product_url = f"{site_url}/product/{alert.product.slug}"
+    subject, html_body = render_back_in_stock_email(
+        alert.product.name, product_url, size=req_size
+    )
+    delivery = await send_brevo_email(
+        to=alert.email,
+        subject=subject,
+        html_body=html_body,
+        queue_on_failure=False,
+        category="STOCK_ALERT",
+    )
+    if not delivery.get("delivered"):
+        raise HttpError(
+            502,
+            "L'e-mail n'a pas pu être envoyé pour le moment. L'alerte reste en attente afin de pouvoir être renvoyée plus tard.",
+        )
+
     alert.notified = True
     await alert.asave(update_fields=["notified"])
     await record_audit(
         request.auth,
         "STOCK_ALERT_NOTIFIED",
+        f"Alerte réassort envoyée par e-mail : {alert.email} ({alert.product.name})",
         "StockAlert",
         str(alert.uid),
-        f"Alerte réassort marquée notifiée : {alert.email} ({alert.product.name})",
     )
-    return {"id": str(alert.uid), "notified": True}
+    return {"id": str(alert.uid), "notified": True, "email_sent": True}
+
+
+# ============================================================================
+# 14. FILE D'ATTENTE E-MAILS DIFFÉRÉS (ADMIN PARAMÈTRES)
+# ============================================================================
+
+@router.get("/v-ctrl-x9k/email-queue", auth=AsyncAdminAuthBearer())
+async def admin_get_email_queue(request):
+    require_permission(request.auth, "cms.manage")
+
+    @sync_to_async
+    def _fetch():
+        cfg = CompanySettings.get_solo()
+        pending_count = QueuedEmail.objects.filter(
+            status=QueuedEmail.StatusChoices.PENDING
+        ).count()
+        sent_count = QueuedEmail.objects.filter(
+            status=QueuedEmail.StatusChoices.SENT
+        ).count()
+        failed_count = QueuedEmail.objects.filter(
+            status=QueuedEmail.StatusChoices.FAILED
+        ).count()
+        items = list(
+            QueuedEmail.objects.order_by("status", "-created_at")[:50]
+        )
+        quota = get_daily_email_quota_status_sync()
+        return {
+            "defer_non_urgent_emails": bool(cfg.defer_non_urgent_emails),
+            "pending_count": pending_count,
+            "sent_count": sent_count,
+            "failed_count": failed_count,
+            "daily_quota": quota,
+            "items": [
+                {
+                    "id": str(it.uid),
+                    "to_emails": it.to_emails,
+                    "subject": it.subject,
+                    "category": it.category,
+                    "status": it.status,
+                    "attempts": it.attempts,
+                    "last_error": it.last_error,
+                    "sent_at": it.sent_at.isoformat() if it.sent_at else None,
+                    "created_at": it.created_at.isoformat(),
+                }
+                for it in items
+            ],
+        }
+
+    return await _fetch()
+
+
+@router.patch("/v-ctrl-x9k/email-queue/settings", auth=AsyncAdminAuthBearer())
+async def admin_update_email_queue_settings(request):
+    import json
+
+    require_permission(request.auth, "cms.manage")
+    defer_flag = False
+    if request.body:
+        try:
+            payload = json.loads(request.body.decode("utf-8"))
+            if isinstance(payload, dict) and "defer_non_urgent_emails" in payload:
+                defer_flag = bool(payload["defer_non_urgent_emails"])
+        except Exception:
+            pass
+
+    @sync_to_async
+    def _save():
+        cfg = CompanySettings.get_solo()
+        cfg.defer_non_urgent_emails = defer_flag
+        cfg.save(update_fields=["defer_non_urgent_emails", "updated_at"])
+        return cfg.defer_non_urgent_emails
+
+    saved = await _save()
+    await record_audit(
+        request.auth,
+        "EMAIL_QUEUE_SETTINGS_UPDATED",
+        f"Mode envoi différé e-mails non urgents : {'ACTIVÉ' if saved else 'DÉSACTIVÉ'}",
+        "CompanySettings",
+        "SOLO",
+    )
+    return {"defer_non_urgent_emails": saved}
+
+
+@router.post("/v-ctrl-x9k/email-queue/flush", auth=AsyncAdminAuthBearer())
+async def admin_flush_email_queue(request):
+    import json
+
+    require_permission(request.auth, "cms.manage")
+    batch_size = 50
+    if request.body:
+        try:
+            payload = json.loads(request.body.decode("utf-8"))
+            if isinstance(payload, dict) and "batch_size" in payload:
+                batch_size = int(payload["batch_size"] or 0)
+        except Exception:
+            batch_size = 50
+
+    res = await sync_to_async(flush_queued_emails_sync, thread_sensitive=False)(batch_size)
+    if res.get("sent_count", 0) > 0:
+        await record_audit(
+            request.auth,
+            "EMAIL_QUEUE_FLUSHED",
+            f"File d'attente e-mails : {res['sent_count']} envoyé(s), {res['remaining_pending']} en attente",
+            "QueuedEmail",
+            "FLUSH",
+        )
+    return res
+
+
+@router.delete("/v-ctrl-x9k/email-queue/sent", auth=AsyncAdminAuthBearer())
+async def admin_purge_sent_email_queue(request):
+    require_permission(request.auth, "cms.manage")
+    deleted, _ = await QueuedEmail.objects.filter(
+        status=QueuedEmail.StatusChoices.SENT
+    ).adelete()
+    return {"deleted": deleted}
 
 
 @router.delete("/v-ctrl-x9k/stock-alerts/{alert_id}", auth=AsyncAdminAuthBearer())

@@ -22,16 +22,16 @@ MAX_GLB_UPLOAD_BYTES = 25 * 1024 * 1024  # 25 Mo max pour les modèles 3D .glb
 # Les 10 modèles 3D par défaut stockés dans le projet (frontestle/public/models/) — PROTÉGÉS, JAMAIS SUPPRIMABLES
 DEFAULT_HERO_GLB_URL = "/models/estle-samurai.glb"
 DEFAULT_HERO_GLB_SLOTS = [
-    {"slot": 1, "key": "default-streetwear-1", "label": "Défaut #01 — Streetwear (Gauche 1)", "side": "left", "collection_slug": "streetwear", "url": DEFAULT_HERO_GLB_URL, "protected": True},
-    {"slot": 2, "key": "default-gothique-1", "label": "Défaut #02 — Gothique (Droite 1)", "side": "right", "collection_slug": "gothique", "url": DEFAULT_HERO_GLB_URL, "protected": True},
-    {"slot": 3, "key": "default-streetwear-2", "label": "Défaut #03 — Streetwear (Gauche 2)", "side": "left", "collection_slug": "streetwear", "url": DEFAULT_HERO_GLB_URL, "protected": True},
-    {"slot": 4, "key": "default-gothique-2", "label": "Défaut #04 — Gothique (Droite 2)", "side": "right", "collection_slug": "gothique", "url": DEFAULT_HERO_GLB_URL, "protected": True},
-    {"slot": 5, "key": "default-streetwear-3", "label": "Défaut #05 — Streetwear (Gauche 3)", "side": "left", "collection_slug": "streetwear", "url": DEFAULT_HERO_GLB_URL, "protected": True},
-    {"slot": 6, "key": "default-gothique-3", "label": "Défaut #06 — Gothique (Droite 3)", "side": "right", "collection_slug": "gothique", "url": DEFAULT_HERO_GLB_URL, "protected": True},
-    {"slot": 7, "key": "default-streetwear-4", "label": "Défaut #07 — Streetwear (Gauche 4)", "side": "left", "collection_slug": "streetwear", "url": DEFAULT_HERO_GLB_URL, "protected": True},
-    {"slot": 8, "key": "default-gothique-4", "label": "Défaut #08 — Gothique (Droite 4)", "side": "right", "collection_slug": "gothique", "url": DEFAULT_HERO_GLB_URL, "protected": True},
-    {"slot": 9, "key": "default-streetwear-5", "label": "Défaut #09 — Streetwear (Gauche 5)", "side": "left", "collection_slug": "streetwear", "url": DEFAULT_HERO_GLB_URL, "protected": True},
-    {"slot": 10, "key": "default-gothique-5", "label": "Défaut #10 — Gothique (Droite 5)", "side": "right", "collection_slug": "gothique", "url": DEFAULT_HERO_GLB_URL, "protected": True},
+    {"slot": 1, "key": "default-streetwear-1", "label": "Défaut #01 — Streetwear (Gauche 1)", "side": "left", "collection_slug": "streetwear", "url": "/models/streetwear-1.glb?v=4", "protected": True},
+    {"slot": 2, "key": "default-gothique-1", "label": "Défaut #02 — Gothique (Droite 1)", "side": "right", "collection_slug": "gothique", "url": "/models/gothique-1.glb?v=3", "protected": True},
+    {"slot": 3, "key": "default-streetwear-2", "label": "Défaut #03 — Streetwear (Gauche 2)", "side": "left", "collection_slug": "streetwear", "url": "/models/streetwear-2.glb?v=3", "protected": True},
+    {"slot": 4, "key": "default-gothique-2", "label": "Défaut #04 — Gothique (Droite 2)", "side": "right", "collection_slug": "gothique", "url": "/models/gothique-2.glb?v=2", "protected": True},
+    {"slot": 5, "key": "default-streetwear-3", "label": "Défaut #05 — Streetwear (Gauche 3)", "side": "left", "collection_slug": "streetwear", "url": "/models/streetwear-3.glb?v=2", "protected": True},
+    {"slot": 6, "key": "default-gothique-3", "label": "Défaut #06 — Gothique (Droite 3)", "side": "right", "collection_slug": "gothique", "url": "/models/gothique-3.glb?v=2", "protected": True},
+    {"slot": 7, "key": "default-streetwear-4", "label": "Défaut #07 — Streetwear (Gauche 4)", "side": "left", "collection_slug": "streetwear", "url": "/models/streetwear-4.glb?v=3", "protected": True},
+    {"slot": 8, "key": "default-gothique-4", "label": "Défaut #08 — Gothique (Droite 4)", "side": "right", "collection_slug": "gothique", "url": "/models/gothique-4.glb?v=2", "protected": True},
+    {"slot": 9, "key": "default-streetwear-5", "label": "Défaut #09 — Streetwear (Gauche 5)", "side": "left", "collection_slug": "streetwear", "url": "/models/streetwear-5.glb?v=2", "protected": True},
+    {"slot": 10, "key": "default-gothique-5", "label": "Défaut #10 — Gothique (Droite 5)", "side": "right", "collection_slug": "gothique", "url": "/models/gothique-5.glb?v=2", "protected": True},
 ]
 
 

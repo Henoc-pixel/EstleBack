@@ -60,62 +60,169 @@ class Command(BaseCommand):
             },
             {
                 "key": "shipping_ci",
+                "section": "SHIPPING",
                 "title": "EXPÉDITION PRIVÉE CÔTE D'IVOIRE & INTERNATIONAL",
-                "subtitle": "Coursier dédié Abidjan (24h) & Expédition Nationale (48h)",
+                "subtitle": "Coursier dédié Abidjan (24h), Intérieur CI (48h) & Diaspora DHL (4–7j)",
                 "body": (
-                    "Livraison par coursier privé sur toutes les communes d'Abidjan (Cocody, Plateau, Marcory, "
-                    "Zone 4, Riviera, Yopougon) et expédition sécurisée vers Yamoussoukro, Bouaké, San-Pédro et Korhogo."
+                    "Livraison par coursier privé sur toutes les communes d'Abidjan, expédition suivie "
+                    "vers l'intérieur de la Côte d'Ivoire et livraison internationale DHL Express vers "
+                    "l'Europe, le Canada, les États-Unis et l'Afrique."
                 ),
                 "cta_label": "VOIR LES CONDITIONS",
+            },
+            {
+                "key": "home_universe_clothing",
+                "section": "HOME",
+                "title": "CLOTHING & TAILORING",
+                "subtitle": "01 • CLOTHING",
+                "body": "Hoodies lourds 540 GSM, vestes architecturales, pantalons cargo et pièces signature de la Maison ETSLE.",
+                "cta_label": "EXPLORER LE SHOP",
+            },
+            {
+                "key": "home_universe_footwear",
+                "section": "HOME",
+                "title": "FOOTWEAR WALL",
+                "subtitle": "02 • FOOTWEAR • EU 38—45",
+                "body": "Sneakers, boots techniques, runners et plateformes exposés sur mur lumineux avec inspection 60 FPS.",
+                "cta_label": "EXPLORER FOOTWEAR",
+            },
+            {
+                "key": "home_universe_accessories",
+                "section": "HOME",
+                "title": "ACCESSORIES GALLERY",
+                "subtitle": "03 • ACCESSORIES",
+                "body": "Maroquinerie, lunettes, bijoux, casquettes et ceintures exposés sur colonnes architecturales sans taille.",
+                "cta_label": "EXPLORER ACCESSORIES",
+            },
+            {
+                "key": "about_hero",
+                "section": "ABOUT",
+                "title": "MAISON INDÉPENDANTE DE GOTHIC STREETWEAR — ABIDJAN",
+                "subtitle": "THE ART OF BEING DIFFERENT.",
+                "body": (
+                    "Née à Abidjan, la Maison ETSLE explore la rencontre entre le streetwear contemporain "
+                    "et l'esthétique gothique. Entre rigueur architecturale, volumes sculpturaux 540 GSM "
+                    "et savoir-faire d'atelier, chaque pièce est conçue comme un manifeste d'individualité."
+                ),
+                "cta_label": "DÉCOUVRIR LES COLLECTIONS",
+            },
+            {
+                "key": "about_story",
+                "section": "ABOUT",
+                "title": "L'HISTOIRE D'UNE SIGNATURE ARCHITECTURALE",
+                "subtitle": "GENÈSE • ABIDJAN",
+                "body": (
+                    "Fondée en Côte d'Ivoire avec une vision internationale, ETSLE façonne des silhouettes "
+                    "pensées pour durer : coton lourd, coupes nettes, finitions d'atelier et séries limitées."
+                ),
+                "cta_label": "",
+            },
+            {
+                "key": "about_craft",
+                "section": "ABOUT",
+                "title": "SAVOIR-FAIRE & MATIÈRES 540 GSM",
+                "subtitle": "ATELIER & EXIGENCE",
+                "body": (
+                    "Chaque pièce est sélectionnée et contrôlée dans notre atelier d'Abidjan : grammages "
+                    "denses, coutures renforcées, teintures profondes et contrôle qualité avant chaque expédition."
+                ),
+                "cta_label": "",
+            },
+            {
+                "key": "about_values",
+                "section": "ABOUT",
+                "title": "INDIVIDUALITÉ, RIGUEUR & EXCLUSIVITÉ",
+                "subtitle": "MANIFESTE DE LA MAISON",
+                "body": (
+                    "Nous ne suivons pas les tendances éphémères : chaque drop ETSLE est produit en quantités "
+                    "maîtrisées afin de préserver la rareté et la valeur de chaque création."
+                ),
+                "cta_label": "",
+            },
+            {
+                "key": "shipping_returns_intro",
+                "section": "SHIPPING",
+                "title": "Livraison, Retours & Coupons Avoir",
+                "subtitle": "SERVICE CLIENT PRIVÉ • ABIDJAN, CÔTE D'IVOIRE & DIASPORA",
+                "body": (
+                    "Toutes les commandes sont préparées et contrôlées à l'atelier d'Abidjan. "
+                    "Vous disposez de 14 jours après livraison pour retourner un article ou une commande "
+                    "et choisir un échange, un remboursement ou un Coupon Avoir personnel valable 90 jours."
+                ),
+                "cta_label": "INITIER UN RETOUR OU ÉCHANGE",
+            },
+            {
+                "key": "legal_cgv",
+                "section": "LEGAL",
+                "title": "Conditions Générales de Vente (CGV)",
+                "subtitle": "DOCUMENTS OFFICIELS • ABIDJAN",
+                "body": "",
+                "cta_label": "",
+            },
+            {
+                "key": "legal_privacy",
+                "section": "LEGAL",
+                "title": "Politique de Confidentialité & Cookies",
+                "subtitle": "PROTECTION DES DONNÉES • ETSLE",
+                "body": "",
+                "cta_label": "",
+            },
+            {
+                "key": "legal_mentions",
+                "section": "LEGAL",
+                "title": "Mentions Légales",
+                "subtitle": "IDENTITÉ ÉDITORIALE",
+                "body": "",
+                "cta_label": "",
             },
         ]
         for entry in cms_entries:
             SiteContent.objects.update_or_create(key=entry["key"], defaults=entry)
 
-        # 3. Moyens de paiement unifiés via Jèko (Mobile Money CI + Cartes Visa/Mastercard Internationales)
+        # 3. Moyens de paiement unifiés (Mobile Money CI + Cartes Visa/Mastercard Internationales)
         payment_configs = [
             {
                 "code": "WAVE",
-                "name": "Wave Côte d'Ivoire (via Jèko)",
-                "description": "Paiement mobile instantané via l'application Wave CI (+225), sécurisé par Jèko.",
-                "instructions": "Redirection sécurisée vers Wave via Jèko avec confirmation automatique.",
-                "badge_label": "Actif • Jèko Instantané",
+                "name": "Wave Côte d'Ivoire",
+                "description": "Paiement mobile instantané et sécurisé via l'application Wave CI (+225).",
+                "instructions": "Redirection sécurisée vers Wave avec confirmation automatique de votre commande.",
+                "badge_label": "Instantané • Mobile Money",
                 "is_active": True,
                 "display_order": 1,
             },
             {
                 "code": "ORANGE_MONEY",
-                "name": "Orange Money CI (via Jèko)",
-                "description": "Règlement sécurisé par Orange Money Côte d'Ivoire via Jèko.",
-                "instructions": "Validation rapide Orange Money via Jèko Checkout.",
-                "badge_label": "Actif • Jèko Mobile Money",
+                "name": "Orange Money CI",
+                "description": "Règlement sécurisé par Orange Money Côte d'Ivoire (+225).",
+                "instructions": "Validation rapide Orange Money avec confirmation automatique.",
+                "badge_label": "Mobile Money CI",
                 "is_active": True,
                 "display_order": 2,
             },
             {
                 "code": "MTN_MOMO",
-                "name": "MTN Mobile Money (via Jèko)",
-                "description": "Paiement MTN MoMo Côte d'Ivoire sécurisé par Jèko.",
-                "instructions": "Validation USSD / mobile MTN MoMo avec confirmation webhook Jèko.",
-                "badge_label": "Actif • Jèko Mobile Money",
+                "name": "MTN Mobile Money",
+                "description": "Paiement MTN MoMo Côte d'Ivoire sécurisé.",
+                "instructions": "Validation USSD / mobile MTN MoMo avec confirmation instantanée.",
+                "badge_label": "Mobile Money CI",
                 "is_active": True,
                 "display_order": 3,
             },
             {
                 "code": "MOOV_MONEY",
-                "name": "Moov Money CI (via Jèko)",
-                "description": "Paiement Moov Money Côte d'Ivoire sécurisé par Jèko.",
-                "instructions": "Validation Moov Money avec confirmation webhook Jèko.",
-                "badge_label": "Actif • Jèko Mobile Money",
+                "name": "Moov Money CI",
+                "description": "Paiement Moov Money Côte d'Ivoire sécurisé.",
+                "instructions": "Validation Moov Money avec confirmation instantanée.",
+                "badge_label": "Mobile Money CI",
                 "is_active": True,
                 "display_order": 4,
             },
             {
                 "code": "CARD",
                 "name": "Carte Bancaire Internationale (Visa / Mastercard)",
-                "description": "Paiement 3D-Secure mondial (Europe, Amérique, Afrique) — débit, crédit ou prépayée via Jèko.",
-                "instructions": "Accepte les cartes Visa & Mastercard internationales 3D-Secure via Jèko.",
-                "badge_label": "Actif • Monde entier 3DS",
+                "description": "Paiement 3D-Secure mondial (Europe, Amérique, Afrique) — débit, crédit ou prépayée.",
+                "instructions": "Accepte les cartes Visa & Mastercard internationales protégées par 3D-Secure.",
+                "badge_label": "Monde entier • 3D-Secure",
                 "is_active": True,
                 "display_order": 5,
             },
@@ -135,8 +242,8 @@ class Command(BaseCommand):
                     "et traitements tinctoriaux noir obsidienne et vert sapin profond."
                 ),
                 "editorial_quote": "« La matière absorbe la lumière pour ne laisser parler que la coupe. »",
-                "hero_image": "https://images.unsplash.com/photo-1509631179647-0177331693ae?w=1400&auto=format&fit=crop&q=85",
-                "secondary_image": "https://images.unsplash.com/photo-1515886657613-9f3515b0c78f?w=1200&auto=format&fit=crop&q=80",
+                "hero_image": "https://pub-5a76f31d6e2042788c69c58663b99f39.r2.dev/collections/collection-streetwear-fe5e5bd0.webp",
+                "secondary_image": "https://pub-5a76f31d6e2042788c69c58663b99f39.r2.dev/collections/collection-streetwear-fe5e5bd0.webp",
                 "accent_color": "#0E2920",
                 "showcase_index": 1,
                 "shader_type": "cloth",
@@ -152,8 +259,8 @@ class Command(BaseCommand):
                     "sans col inspirés de l'architecture contemporaine d'Abidjan."
                 ),
                 "editorial_quote": "« Une armure silencieuse taillée pour traverser la nuit urbaine. »",
-                "hero_image": "https://images.unsplash.com/photo-1617137984095-74e4e5e3613f?w=1400&auto=format&fit=crop&q=85",
-                "secondary_image": "https://images.unsplash.com/photo-1507679799987-c73779587ccf?w=1200&auto=format&fit=crop&q=80",
+                "hero_image": "https://pub-5a76f31d6e2042788c69c58663b99f39.r2.dev/collections/guotique_paysage-28e5a35b.webp",
+                "secondary_image": "https://pub-5a76f31d6e2042788c69c58663b99f39.r2.dev/collections/guotique_paysage-28e5a35b.webp",
                 "accent_color": "#9A8253",
                 "showcase_index": 2,
                 "shader_type": "monolith",
@@ -169,8 +276,8 @@ class Command(BaseCommand):
                     "or sombre (#9A8253) sur velours technique et gabardine vert sapin (#0E2920)."
                 ),
                 "editorial_quote": "« Chaque pièce porte un numéro d'archive unique gravé à l'atelier. »",
-                "hero_image": "https://images.unsplash.com/photo-1539109136881-3be0616acf4b?w=1400&auto=format&fit=crop&q=85",
-                "secondary_image": "https://images.unsplash.com/photo-1487222477894-8943e31ef7b2?w=1200&auto=format&fit=crop&q=80",
+                "hero_image": "https://pub-5a76f31d6e2042788c69c58663b99f39.r2.dev/collections/guotique_paysage-28e5a35b.webp",
+                "secondary_image": "/images/universes/clothing.webp",
                 "accent_color": "#1B4D3E",
                 "showcase_index": 3,
                 "shader_type": "liquid",
@@ -186,8 +293,8 @@ class Command(BaseCommand):
                     "superpositions modulaires et traitements déperlants mats."
                 ),
                 "editorial_quote": "« Le futur du streetwear africain s'écrit dans la maîtrise du volume. »",
-                "hero_image": "https://images.unsplash.com/photo-1552374196-1ab2a1c593e8?w=1400&auto=format&fit=crop&q=85",
-                "secondary_image": "https://images.unsplash.com/photo-1490481651871-ab68de25d43d?w=1200&auto=format&fit=crop&q=80",
+                "hero_image": "/looks/look-01.png",
+                "secondary_image": "/looks/look-02.png",
                 "accent_color": "#9A8253",
                 "showcase_index": 4,
                 "shader_type": "kinetic",
@@ -226,17 +333,17 @@ class Command(BaseCommand):
                 "images": [
                     (
                         "FRONT",
-                        "https://images.unsplash.com/photo-1556821840-3a63f95609a7?w=1200&auto=format&fit=crop&q=85",
+                        "/looks/look-03.png",
                         "Vue de Face — Volume boxy 540 GSM",
                     ),
                     (
                         "BACK",
-                        "https://images.unsplash.com/photo-1578681994506-b8f463449011?w=1200&auto=format&fit=crop&q=85",
+                        "/looks/look-04.png",
                         "Vue de Dos — Coutures dorsales inversées",
                     ),
                     (
                         "DETAIL",
-                        "https://images.unsplash.com/photo-1620799140408-edc6dcb6d633?w=1200&auto=format&fit=crop&q=85",
+                        "/looks/look-05.png",
                         "Macro — Grain du coton 540 GSM & broderie ton sur ton",
                     ),
                 ],
@@ -265,17 +372,17 @@ class Command(BaseCommand):
                 "images": [
                     (
                         "FRONT",
-                        "https://images.unsplash.com/photo-1521572267360-ee0c2909d518?w=1200&auto=format&fit=crop&q=85",
+                        "/looks/look-06.png",
                         "Vue de Face — Drapé diagonal",
                     ),
                     (
                         "BACK",
-                        "https://images.unsplash.com/photo-1583743814966-8936f5b7be1a?w=1200&auto=format&fit=crop&q=85",
+                        "/looks/look-07.png",
                         "Vue de Dos — Ligne verticale signature ESTLE",
                     ),
                     (
                         "DETAIL",
-                        "https://images.unsplash.com/photo-1503342217505-b0a15ec3261c?w=1200&auto=format&fit=crop&q=85",
+                        "/images/universes/accessories.webp",
                         "Macro — Col côtelé haute densité 35mm",
                     ),
                 ],
@@ -304,17 +411,17 @@ class Command(BaseCommand):
                 "images": [
                     (
                         "FRONT",
-                        "https://images.unsplash.com/photo-1624378439575-d8705ad7ae80?w=1200&auto=format&fit=crop&q=85",
+                        "https://pub-5a76f31d6e2042788c69c58663b99f39.r2.dev/collections/collection-streetwear-fe5e5bd0.webp",
                         "Vue de Face — Poches soufflets architecturales",
                     ),
                     (
                         "BACK",
-                        "https://images.unsplash.com/photo-1517445312882-bc9910d016b7?w=1200&auto=format&fit=crop&q=85",
+                        "https://pub-5a76f31d6e2042788c69c58663b99f39.r2.dev/collections/guotique_paysage-28e5a35b.webp",
                         "Vue de Dos — Découpes articulées aux genoux",
                     ),
                     (
                         "DETAIL",
-                        "https://images.unsplash.com/photo-1541099649105-f69ad21f3246?w=1200&auto=format&fit=crop&q=85",
+                        "/images/universes/clothing.webp",
                         "Macro — Sangle de réglage et rivet gravé ESTLE",
                     ),
                 ],
@@ -343,17 +450,17 @@ class Command(BaseCommand):
                 "images": [
                     (
                         "FRONT",
-                        "https://images.unsplash.com/photo-1539533018447-63fcce2678e3?w=1200&auto=format&fit=crop&q=85",
+                        "/looks/look-01.png",
                         "Vue de Face — Ligne monolithique sans revers",
                     ),
                     (
                         "BACK",
-                        "https://images.unsplash.com/photo-1507679799987-c73779587ccf?w=1200&auto=format&fit=crop&q=85",
+                        "/looks/look-02.png",
                         "Vue de Dos — Fente médiane haute",
                     ),
                     (
                         "DETAIL",
-                        "https://images.unsplash.com/photo-1490481651871-ab68de25d43d?w=1200&auto=format&fit=crop&q=85",
+                        "/looks/look-03.png",
                         "Macro — Passepoil intérieur Or Sombre #9A8253",
                     ),
                 ],
@@ -382,17 +489,17 @@ class Command(BaseCommand):
                 "images": [
                     (
                         "FRONT",
-                        "https://images.unsplash.com/photo-1539109136881-3be0616acf4b?w=1200&auto=format&fit=crop&q=85",
+                        "https://pub-5a76f31d6e2042788c69c58663b99f39.r2.dev/collections/guotique_paysage-28e5a35b.webp",
                         "Vue de Face — Croisement asymétrique Vert Sapin",
                     ),
                     (
                         "BACK",
-                        "https://images.unsplash.com/photo-1509631179647-0177331693ae?w=1200&auto=format&fit=crop&q=85",
+                        "https://pub-5a76f31d6e2042788c69c58663b99f39.r2.dev/collections/collection-streetwear-fe5e5bd0.webp",
                         "Vue de Dos — Broderie géométrique Or Sombre",
                     ),
                     (
                         "DETAIL",
-                        "https://images.unsplash.com/photo-1487222477894-8943e31ef7b2?w=1200&auto=format&fit=crop&q=85",
+                        "/looks/look-04.png",
                         "Macro — Numérotation d'archive cousue main",
                     ),
                 ],
@@ -420,17 +527,17 @@ class Command(BaseCommand):
                 "images": [
                     (
                         "FRONT",
-                        "https://images.unsplash.com/photo-1617137984095-74e4e5e3613f?w=1200&auto=format&fit=crop&q=85",
+                        "https://pub-5a76f31d6e2042788c69c58663b99f39.r2.dev/collections/guotique_paysage-28e5a35b.webp",
                         "Vue de Face — Tombé structuré",
                     ),
                     (
                         "BACK",
-                        "https://images.unsplash.com/photo-1552374196-1ab2a1c593e8?w=1200&auto=format&fit=crop&q=85",
+                        "/looks/look-05.png",
                         "Vue de Dos — Empiècement d'épaule doublé",
                     ),
                     (
                         "DETAIL",
-                        "https://images.unsplash.com/photo-1515886657613-9f3515b0c78f?w=1200&auto=format&fit=crop&q=85",
+                        "/looks/look-06.png",
                         "Macro — Bouton en corne fumée gravé",
                     ),
                 ],
@@ -459,17 +566,17 @@ class Command(BaseCommand):
                 "images": [
                     (
                         "FRONT",
-                        "https://images.unsplash.com/photo-1551028719-00167b16eac5?w=1200&auto=format&fit=crop&q=85",
+                        "/looks/look-07.png",
                         "Vue de Face — Volume cocon & zip Or Sombre",
                     ),
                     (
                         "BACK",
-                        "https://images.unsplash.com/photo-1544441893-675973e31985?w=1200&auto=format&fit=crop&q=85",
+                        "/images/universes/accessories.webp",
                         "Vue de Dos — Pli d'aisance dorsal architectural",
                     ),
                     (
                         "DETAIL",
-                        "https://images.unsplash.com/photo-1591047139829-d91aecb6caea?w=1200&auto=format&fit=crop&q=85",
+                        "https://pub-5a76f31d6e2042788c69c58663b99f39.r2.dev/collections/collection-streetwear-fe5e5bd0.webp",
                         "Macro — Zip métallique Aged Gold & fronces manches",
                     ),
                 ],
@@ -497,17 +604,17 @@ class Command(BaseCommand):
                 "images": [
                     (
                         "FRONT",
-                        "https://images.unsplash.com/photo-1548036328-c9fa89d128fa?w=1200&auto=format&fit=crop&q=85",
+                        "/images/universes/accessories.webp",
                         "Vue de Face — Géométrie trapézoïdale",
                     ),
                     (
                         "BACK",
-                        "https://images.unsplash.com/photo-1553062407-98eeb64c6a62?w=1200&auto=format&fit=crop&q=85",
+                        "/images/universes/accessories.webp",
                         "Vue de Dos — Sangle tactique articulée",
                     ),
                     (
                         "DETAIL",
-                        "https://images.unsplash.com/photo-1590874103328-eac38a683ce7?w=1200&auto=format&fit=crop&q=85",
+                        "/images/universes/accessories.webp",
                         "Macro — Plaque métallique gravée ESTLE Abidjan",
                     ),
                 ],

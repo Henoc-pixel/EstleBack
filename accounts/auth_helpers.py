@@ -1,10 +1,14 @@
 import datetime
 import hashlib
 import hmac
+import logging
 import secrets
 import uuid
+from typing import Optional
 import jwt
 from django.conf import settings
+
+security_logger = logging.getLogger("etsle.security")
 from django.contrib.auth import get_user_model
 from ninja.errors import HttpError
 from ninja.security import APIKeyCookie, HttpBearer
@@ -276,7 +280,12 @@ async def record_audit(
             metadata=full_metadata,
         )
     except Exception:
-        pass
+        security_logger.exception(
+            "Échec d'enregistrement AuditLog action=%s target=%s/%s",
+            action,
+            target_type,
+            target_id,
+        )
 
 
 async def create_notification(
@@ -341,6 +350,19 @@ def _extract_cookie_token_with_csrf(request) -> str | None:
         ):
             return None
     return cookie_tok
+
+
+async def optional_authenticate_request(request):
+    """Authentifie optionnellement une requête (Bearer ou cookie HttpOnly + vérif token_type & sec_fp)."""
+    auth_header = request.headers.get("Authorization", "")
+    if auth_header.startswith("Bearer "):
+        token = auth_header[7:].strip()
+        if token:
+            return await _authenticate_jwt_token(request, token, require_admin=False)
+    cookie_tok = _extract_cookie_token_with_csrf(request)
+    if cookie_tok:
+        return await _authenticate_jwt_token(request, cookie_tok, require_admin=False)
+    return None
 
 
 class AsyncAuthBearer(HttpBearer):

@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import secrets
@@ -8,6 +9,7 @@ import urllib.request
 from datetime import timedelta
 from typing import List, Optional
 from asgiref.sync import sync_to_async
+from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.db.models import Count, Q, Sum
 from django.http import HttpResponse, JsonResponse
@@ -18,10 +20,13 @@ from ninja.errors import HttpError
 from core.crypto import decrypt_secret, encrypt_secret
 from core.mailer import (
     fire_and_forget_email,
+    render_admin_security_alert_email,
     render_otp_verification_email,
     render_password_reset_email,
     render_welcome_email,
+    resolve_public_site_url,
     send_brevo_email,
+    send_or_defer_email,
 )
 from core.turnstile import verify_turnstile_token
 from core.uid_utils import parse_uuid
@@ -39,6 +44,7 @@ from .auth_helpers import (
     set_auth_cookies,
 )
 from .models import (
+    ALL_PERMISSION_CODES,
     ALL_PERMISSIONS,
     AuditLog,
     CustomerAddress,
@@ -144,11 +150,17 @@ async def send_verification_code(request, data: SendVerificationCodeSchema):
     )
 
     subject, html_body = render_otp_verification_email(code, data.first_name.strip(), minutes=15)
-    delivery = await send_brevo_email(to=email, subject=subject, html_body=html_body)
+    delivery = await send_brevo_email(
+        to=email,
+        subject=subject,
+        html_body=html_body,
+        category="OTP",
+        priority="CRITICAL",
+    )
     if not delivery.get("delivered"):
         raise HttpError(
             502,
-            "Impossible d'envoyer le code de vérification par e-mail pour le moment. Veuillez réessayer.",
+            "Le service d'envoi d'e-mails est momentanément indisponible. Veuillez réessayer un peu plus tard.",
         )
 
     return {
@@ -208,9 +220,9 @@ async def register(request, data: RegisterSchema):
     )
     user = await User.objects.select_related("role").aget(id=user.id)
 
-    site_url = os.getenv("FRONTEND_URL", "http://localhost:3000").rstrip("/")
+    site_url = resolve_public_site_url(request)
     w_subject, w_html = render_welcome_email(user.first_name, site_url)
-    fire_and_forget_email(to=user.email, subject=w_subject, html_body=w_html)
+    send_or_defer_email(to=user.email, subject=w_subject, html_body=w_html, category="WELCOME")
 
     remember = bool(getattr(data, "remember_me", False))
     return await _issue_session_response(request, user, remember=remember, status_code=201)
@@ -284,16 +296,16 @@ async def _handle_post_login_security(request, user) -> None:
             "User",
             str(user.uid),
         )
+        sec_subj, sec_html = render_admin_security_alert_email(
+            recipient_name=user.full_name,
+            ip=ip,
+            prev_ip=prev_ip,
+            user_agent=ua,
+        )
         fire_and_forget_email(
             to=user.email,
-            subject="[ALERTE SÉCURITÉ ETSLE] Connexion admin depuis un nouvel appareil/IP",
-            html_body=(
-                f"<p>Bonjour {user.full_name},</p>"
-                f"<p>Une connexion à votre espace administrateur ETSLE vient d'être effectuée depuis une nouvelle adresse IP : "
-                f"<strong>{ip}</strong> (précédente : {prev_ip}).</p>"
-                f"<p>Appareil : <code>{ua[:160]}</code></p>"
-                f"<p>Si vous n'êtes pas à l'origine de cette connexion, changez immédiatement votre mot de passe.</p>"
-            ),
+            subject=sec_subj,
+            html_body=sec_html,
         )
 
 
@@ -360,19 +372,40 @@ async def verify_2fa_login(request, data: TwoFactorVerifyLoginSchema):
     except User.DoesNotExist:
         raise HttpError(401, "Utilisateur introuvable.")
 
+    now = timezone.now()
+    if user.locked_until and user.locked_until > now:
+        remaining_min = max(1, int((user.locked_until - now).total_seconds() // 60) + 1)
+        raise HttpError(
+            429,
+            f"Compte temporairement verrouillé suite à plusieurs tentatives. Réessayez dans {remaining_min} min.",
+        )
+
     raw_code = data.code.strip().upper()
+    code_hash = hashlib.sha256(raw_code.encode("utf-8")).hexdigest()
     is_valid_totp = verify_totp_code(decrypt_secret(user.totp_secret), raw_code)
     is_valid_backup = False
 
     if not is_valid_totp and isinstance(user.backup_codes, list):
-        if raw_code in user.backup_codes:
+        if code_hash in user.backup_codes or raw_code in user.backup_codes:
             is_valid_backup = True
-            remaining = [c for c in user.backup_codes if c != raw_code]
+            remaining = [c for c in user.backup_codes if c not in (code_hash, raw_code)]
             user.backup_codes = remaining
             await user.asave(update_fields=["backup_codes"])
 
     if not is_valid_totp and not is_valid_backup:
+        user.failed_login_attempts = (user.failed_login_attempts or 0) + 1
+        update_fields = ["failed_login_attempts"]
+        if user.failed_login_attempts >= 5:
+            lock_minutes = min(60, 5 * (2 ** min(user.failed_login_attempts - 5, 4)))
+            user.locked_until = now + timedelta(minutes=lock_minutes)
+            update_fields.append("locked_until")
+        await user.asave(update_fields=update_fields)
         raise HttpError(401, "Code 2FA ou code de secours invalide.")
+
+    if user.failed_login_attempts or user.locked_until:
+        user.failed_login_attempts = 0
+        user.locked_until = None
+        await user.asave(update_fields=["failed_login_attempts", "locked_until"])
 
     await _handle_post_login_security(request, user)
     remember = bool(getattr(data, "remember_me", False))
@@ -385,6 +418,8 @@ def _verify_google_credential(credential: str) -> dict:
         raise HttpError(401, "Jeton Google manquant.")
 
     expected_aud = os.environ.get("GOOGLE_CLIENT_ID", "").strip()
+    if not expected_aud and not settings.DEBUG:
+        raise HttpError(503, "Authentification Google non configurée sur le serveur.")
     is_jwt = token.count(".") == 2
 
     if is_jwt:
@@ -527,30 +562,54 @@ async def change_password(request, data: ChangePasswordSchema):
 
 @router.post("/2fa/setup", auth=AsyncAuthBearer())
 async def setup_2fa(request):
+    import base64
+    import io
+    import segno
+
     user = request.auth
+    if user.is_2fa_enabled:
+        raise HttpError(
+            400,
+            "La 2FA est déjà active. Désactivez-la d'abord avec votre mot de passe ou code actuel avant de la réinitialiser.",
+        )
     secret = generate_totp_secret()
     user.totp_secret = encrypt_secret(secret)
     await user.asave(update_fields=["totp_secret"])
     otpauth_uri = build_otpauth_uri(user.email, secret, issuer="ETSLE")
-    qr_url = f"https://api.qrserver.com/v1/create-qr-code/?size=220x220&data={urllib.parse.quote(otpauth_uri)}"
+
+    # Génération 100 % locale du QR Code SVG (aucun envoi vers un serveur tiers)
+    buf = io.BytesIO()
+    segno.make(otpauth_uri, error="m").save(buf, kind="svg", scale=5, border=2, dark="#0E2920", light="#FFFFFF")
+    qr_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    qr_data_uri = f"data:image/svg+xml;base64,{qr_b64}"
+
     return {
         "secret": secret,
         "otpauth_uri": otpauth_uri,
-        "qr_url": qr_url,
+        "qr_url": qr_data_uri,
     }
 
 
 @router.post("/2fa/enable", auth=AsyncAuthBearer())
 async def enable_2fa(request, data: TwoFactorCodeSchema):
+    from django.core.cache import cache
+
     user = request.auth
+    rl_key = f"2fa_enable_attempts:{user.id}"
+    attempts = int(cache.get(rl_key) or 0)
+    if attempts >= 10:
+        raise HttpError(429, "Trop de tentatives 2FA. Veuillez patienter 5 minutes avant de réessayer.")
     if not user.totp_secret:
         raise HttpError(400, "Veuillez d'abord initialiser la configuration 2FA.")
     if not verify_totp_code(decrypt_secret(user.totp_secret), data.code):
+        cache.set(rl_key, attempts + 1, timeout=300)
         raise HttpError(400, "Code à 6 chiffres invalide. Vérifiez votre application Authenticator.")
+    cache.delete(rl_key)
 
     codes = generate_backup_codes(6)
+    hashed_codes = [hashlib.sha256(c.strip().upper().encode("utf-8")).hexdigest() for c in codes]
     user.is_2fa_enabled = True
-    user.backup_codes = codes
+    user.backup_codes = hashed_codes
     await user.asave(update_fields=["is_2fa_enabled", "backup_codes"])
     await record_audit(user, "TWO_FA_ENABLED", f"2FA activée pour {user.email}", "User", str(user.id))
     return {
@@ -675,16 +734,85 @@ async def set_default_address(request, addr_id: str):
 # 4. ADMINISTRATION : KPIs, RÔLES & PERMISSIONS, COLLABORATEURS, CLIENTS & AUDIT
 # ============================================================================
 
+VALID_PERMISSION_SET = set(ALL_PERMISSION_CODES)
+
+
+def _validate_assignable_permissions(actor, requested: list[str]) -> list[str]:
+    """Valide les permissions demandées et empêche toute escalade de privilèges."""
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in requested or []:
+        code = str(raw).strip()
+        if not code or code in seen:
+            continue
+        if code == "*":
+            if not actor.is_superuser:
+                raise HttpError(403, "Seul un Super Admin peut accorder le joker '*'.")
+            cleaned.append("*")
+            seen.add("*")
+            continue
+        if code not in VALID_PERMISSION_SET:
+            raise HttpError(400, f"Code de permission inconnu : {code}")
+        seen.add(code)
+        cleaned.append(code)
+
+    if not actor.is_superuser:
+        actor_perms = set(actor.effective_permissions)
+        disallowed = [p for p in cleaned if p not in actor_perms]
+        if disallowed:
+            raise HttpError(
+                403,
+                "Escalade de privilèges refusée : vous ne pouvez pas accorder des permissions que vous ne détenez pas.",
+            )
+    return cleaned
+
+
+def _validate_assignable_role(actor, role: Optional[StaffRole]) -> None:
+    """Empêche un non-Super Admin d'assigner super_admin ou un rôle plus privilégié que le sien."""
+    if role is None or actor.is_superuser:
+        return
+    if role.code == "super_admin":
+        raise HttpError(403, "Seul un Super Admin peut assigner le rôle Super Admin.")
+    role_perms = set(role.permissions or [])
+    if "*" in role_perms:
+        raise HttpError(403, "Seul un Super Admin peut assigner un rôle avec privilèges complets.")
+    actor_perms = set(actor.effective_permissions)
+    if not role_perms.issubset(actor_perms):
+        raise HttpError(
+            403,
+            "Escalade de privilèges refusée : ce rôle contient des permissions supérieures aux vôtres.",
+        )
+
+
 @router.get("/v-ctrl-x9k/dashboard", auth=AsyncAdminAuthBearer())
 async def admin_dashboard_kpis(request):
+    require_permission(request.auth, "dashboard.view")
     def _compute():
         orders_qs = Order.objects.all()
         total_orders = orders_qs.count()
         pending_orders = orders_qs.filter(status="PENDING").count()
         shipping_orders = orders_qs.filter(status="SHIPPING").count()
         delivered_orders = orders_qs.filter(status="DELIVERED").count()
-        total_revenue = (
-            orders_qs.exclude(status="CANCELLED").aggregate(s=Sum("total_fcfa"))["s"] or 0
+        from store.models import ReturnRequest
+
+        gross_paid_revenue = (
+            orders_qs.filter(payment_status="PAID")
+            .exclude(status="CANCELLED")
+            .aggregate(s=Sum("total_fcfa"))["s"]
+            or 0
+        )
+        refunded_cashout = (
+            ReturnRequest.objects.filter(
+                cashout_status=ReturnRequest.CashoutStatusChoices.TRANSFERRED
+            ).aggregate(s=Sum("refund_amount_fcfa"))["s"]
+            or 0
+        )
+        total_revenue = max(0, int(gross_paid_revenue) - int(refunded_cashout))
+        pending_revenue = (
+            orders_qs.filter(payment_status="PENDING")
+            .exclude(status="CANCELLED")
+            .aggregate(s=Sum("total_fcfa"))["s"]
+            or 0
         )
 
         total_products = Product.objects.filter(is_active=True).count()
@@ -725,6 +853,8 @@ async def admin_dashboard_kpis(request):
 
         return {
             "total_revenue_fcfa": total_revenue,
+            "pending_revenue_fcfa": pending_revenue,
+            "refunded_cashout_fcfa": int(refunded_cashout),
             "total_orders": total_orders,
             "pending_orders": pending_orders,
             "shipping_orders": shipping_orders,
@@ -741,11 +871,23 @@ async def admin_dashboard_kpis(request):
 
 @router.get("/v-ctrl-x9k/permissions", auth=AsyncAdminAuthBearer())
 async def list_permissions(request):
+    if not (
+        request.auth.is_superuser
+        or request.auth.has_estle_perm("roles.manage")
+        or request.auth.has_estle_perm("team.manage")
+    ):
+        raise HttpError(403, "Permission requise : roles.manage ou team.manage.")
     return ALL_PERMISSIONS
 
 
 @router.get("/v-ctrl-x9k/roles", response=List[RoleOutSchema], auth=AsyncAdminAuthBearer())
 async def list_roles(request):
+    if not (
+        request.auth.is_superuser
+        or request.auth.has_estle_perm("roles.manage")
+        or request.auth.has_estle_perm("team.manage")
+    ):
+        raise HttpError(403, "Permission requise : roles.manage ou team.manage.")
     def _fetch():
         roles = StaffRole.objects.annotate(user_count=Count("users")).order_by("id")
         return [
@@ -767,6 +909,7 @@ async def list_roles(request):
 @router.post("/v-ctrl-x9k/roles", response={201: RoleOutSchema}, auth=AsyncAdminAuthBearer())
 async def create_role(request, data: RoleWriteSchema):
     require_permission(request.auth, "roles.manage")
+    validated_perms = _validate_assignable_permissions(request.auth, data.permissions)
     code = slugify(data.code or data.name).replace("-", "_")
     if not code:
         raise HttpError(400, "Code de rôle invalide.")
@@ -777,7 +920,7 @@ async def create_role(request, data: RoleWriteSchema):
         code=code,
         name=data.name.strip(),
         description=data.description.strip(),
-        permissions=data.permissions,
+        permissions=validated_perms,
         is_system=False,
     )
     await record_audit(request.auth, "ROLE_CREATED", f"Rôle créé : {role.name}", "StaffRole", str(role.uid))
@@ -801,10 +944,13 @@ async def update_role(request, role_id: str, data: RoleWriteSchema):
     except StaffRole.DoesNotExist:
         raise HttpError(404, "Rôle introuvable.")
 
+    if role.code == "super_admin" and not request.auth.is_superuser:
+        raise HttpError(403, "Seul un Super Admin peut modifier le rôle Super Admin.")
+
     role.name = data.name.strip()
     role.description = data.description.strip()
     if role.code != "super_admin":
-        role.permissions = data.permissions
+        role.permissions = _validate_assignable_permissions(request.auth, data.permissions)
     await role.asave()
     user_count = await User.objects.filter(role_id=role.id).acount()
     await record_audit(request.auth, "ROLE_UPDATED", f"Rôle mis à jour : {role.name}", "StaffRole", str(role.uid))
@@ -861,6 +1007,9 @@ async def create_collaborator(request, data: CollaboratorCreateSchema):
             role = await StaffRole.objects.aget(uid=role_uid)
         except StaffRole.DoesNotExist:
             raise HttpError(400, "Rôle sélectionné introuvable.")
+        _validate_assignable_role(request.auth, role)
+
+    validated_extra = _validate_assignable_permissions(request.auth, data.extra_permissions)
 
     user = await sync_to_async(User.objects.create_user)(
         email=email,
@@ -871,7 +1020,7 @@ async def create_collaborator(request, data: CollaboratorCreateSchema):
         job_title=data.job_title.strip(),
         account_type="COLLABORATOR",
         role=role,
-        extra_permissions=data.extra_permissions,
+        extra_permissions=validated_extra,
         is_staff=True,
         is_active=True,
     )
@@ -906,13 +1055,21 @@ async def update_collaborator(request, collab_id: str, data: CollaboratorUpdateS
     if data.job_title is not None:
         user.job_title = data.job_title.strip()
     if data.role_id is not None:
+        if user.id == request.auth.id and not request.auth.is_superuser:
+            raise HttpError(403, "Vous ne pouvez pas modifier votre propre rôle.")
         role_uid = parse_uuid(data.role_id, "Rôle introuvable.")
         try:
-            user.role = await StaffRole.objects.aget(uid=role_uid)
+            target_role = await StaffRole.objects.aget(uid=role_uid)
         except StaffRole.DoesNotExist:
             raise HttpError(400, "Rôle introuvable.")
+        _validate_assignable_role(request.auth, target_role)
+        user.role = target_role
     if data.extra_permissions is not None:
-        user.extra_permissions = data.extra_permissions
+        if user.id == request.auth.id and not request.auth.is_superuser:
+            raise HttpError(403, "Vous ne pouvez pas modifier vos propres permissions directes.")
+        user.extra_permissions = _validate_assignable_permissions(
+            request.auth, data.extra_permissions
+        )
     if data.is_active is not None:
         if user.id == request.auth.id and not data.is_active:
             raise HttpError(400, "Vous ne pouvez pas désactiver votre propre compte.")
@@ -975,18 +1132,20 @@ async def delete_collaborator(request, collab_id: str):
 
 
 @router.get("/v-ctrl-x9k/customers", response=List[CustomerSummarySchema], auth=AsyncAdminAuthBearer())
-async def list_customers(request):
+async def list_customers(request, limit: int = 100, offset: int = 0):
     require_permission(request.auth, "customers.view")
+    safe_limit = max(1, min(int(limit), 200))
+    safe_offset = max(0, int(offset))
 
     def _fetch():
         clients = (
             User.objects.filter(account_type="CLIENT", is_staff=False)
             .prefetch_related("addresses")
-            .order_by("-date_joined")
+            .order_by("-date_joined")[safe_offset : safe_offset + safe_limit]
         )
         order_stats = {
             row["user_id"]: (row["cnt"], row["spent"] or 0)
-            for row in Order.objects.filter(user__isnull=False)
+            for row in Order.objects.filter(user__isnull=False, payment_status="PAID")
             .exclude(status="CANCELLED")
             .values("user_id")
             .annotate(cnt=Count("id"), spent=Sum("total_fcfa"))
@@ -1261,10 +1420,16 @@ async def forgot_password(request, payload: ForgotPasswordSchema):
         token=token,
         expires_at=expires_at,
     )
-    frontend_url = os.getenv("FRONTEND_URL", "http://localhost:3000").rstrip("/")
+    frontend_url = resolve_public_site_url(request)
     reset_url = f"{frontend_url}/reset-password?token={token}"
     subject, html_body = render_password_reset_email(user.full_name, reset_url)
-    await send_brevo_email(to=user.email, subject=subject, html_body=html_body)
+    await send_brevo_email(
+        to=user.email,
+        subject=subject,
+        html_body=html_body,
+        category="PASSWORD_RESET",
+        priority="CRITICAL",
+    )
     return {
         "ok": True,
         "message": "Un lien sécurisé de réinitialisation a été envoyé à votre adresse e-mail (valable 1 heure).",
